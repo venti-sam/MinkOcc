@@ -1,0 +1,35 @@
+# nuScenes-mini debugging run (scripts/create_infos.py --version v1.0-mini).
+_base_: minkocc_semi10.yaml
+
+data:
+  train_info: data/nuscenes/minkocc_infos_mini_train.pkl
+  val_info: data/nuscenes/minkocc_infos_mini_val.pkl
+  labelled_ratio: 0.5               # mini has 8 training scenes
+  split_file: data/nuscenes/minkocc/splits/mini_0.50_seed0.json
+  batch_size: 1
+  num_workers: 2
+
+model:
+  image:
+    depth: 18
+    fpn_channels: 64
+
+loss:
+  class_weights:
+    counts_file: data/nuscenes/minkocc/class_counts_mini_0.50_seed0.json
+
+train:
+  work_dir: work_dirs/minkocc_mini
+  epochs: 4
+  eval_interval: 2
+  log_interval: 10
+  phases:
+    - name: warmup
+      until_epoch: 1
+      sampler: labelled
+    - name: semi
+      until_epoch: 4
+      sampler: mixed
+      labelled_per_batch: 1
+      lidar: true
+      render: true

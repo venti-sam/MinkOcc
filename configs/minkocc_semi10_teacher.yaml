@@ -1,0 +1,23 @@
+# minkocc_semi10 plus mean-teacher 3D pseudo-labels on unlabelled frames (gap #13).
+# The EMA teacher is created from the warm-started student when "semi" begins;
+# confident non-free predictions become 3D CE targets for unlabelled frames.
+_base_: minkocc_semi10.yaml
+
+train:
+  work_dir: work_dirs/minkocc_semi10_teacher
+  teacher:
+    momentum: 0.999
+    threshold: 0.7
+  phases:
+    - name: warmup
+      until_epoch: 6
+      sampler: labelled
+      occ3d: true
+    - name: semi
+      until_epoch: 30
+      sampler: mixed
+      labelled_per_batch: 1
+      occ3d: true
+      lidar: true
+      render: true
+      teacher: true

@@ -1,0 +1,41 @@
+# The paper's two-stage protocol (MinkOcc, arXiv 2504.02270), as far as it is specified.
+#
+# 1. supervised (epochs 0-9): the 10% labelled scenes, 0.5 * 3D CE + 1 * BCE.
+# 2. weak (epochs 10-29): all frames, 3D CE off; 0.5 * 2D CE (rendered vs
+#    pseudo-labels, confidence weighted) + 1 * BCE on LiDAR-accumulation targets.
+#
+# Not specified in the paper (our choices): the epochs per stage, how the 10%
+# is drawn (random scenes, seed 0), sweeps for accumulation, render resolution.
+#
+# The paper's architecture: image features sampled at each LiDAR point
+# (fusion.type: point) and no depth head.
+_base_: base.yaml
+
+model:
+  fusion:
+    type: point
+  depth:
+    enabled: false
+
+data:
+  labelled_ratio: 0.1
+  split_seed: 0
+  split_file: data/nuscenes/minkocc/splits/semi_0.10_seed0.json
+
+loss:
+  class_weights:
+    counts_file: data/nuscenes/minkocc/class_counts_semi_0.10_seed0.json
+
+train:
+  work_dir: work_dirs/minkocc_semi10_paper
+  phases:
+    - name: supervised
+      until_epoch: 10
+      sampler: labelled
+      occ3d: true
+    - name: weak
+      until_epoch: 30
+      sampler: all
+      occ3d: false
+      lidar: true
+      render: true

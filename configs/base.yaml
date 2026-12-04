@@ -1,0 +1,102 @@
+# Shared settings: Occ3D-nuScenes grid, nuScenes cameras, MinkOcc model.
+# Experiment configs set `_base_: base.yaml` and override what differs.
+# Every key is a field of minkocc/config.py; unknown keys are errors.
+
+grid:
+  range_min: [-40.0, -40.0, -1.0]   # Occ3D: [-40, 40] x [-40, 40] x [-1, 5.4] m, ego frame
+  voxel_size: 0.4
+  shape: [200, 200, 16]
+
+data:
+  root: data/nuscenes
+  train_info: data/nuscenes/minkocc_infos_train.pkl
+  val_info: data/nuscenes/minkocc_infos_val.pkl
+  occ3d_dir: data/nuscenes/gts
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets
+  sup2d_template: "{root}/minkocc/pseudo2d_ds4/{cam}/{stem}.npz"
+  sup2d_label_space: occ3d
+  sup2d_downsample: 4               # 900x1600 images -> 225x400 label maps
+  image_size: [384, 704]
+  original_image_size: [900, 1600]
+  num_sweeps: 1                     # gap #16: set >1 for multi-sweep input (adds a time-lag channel)
+  ignore_unobserved: true           # gap #10: voxels outside Occ3D's camera mask are unknown, not free
+  batch_size: 2                     # per GPU (paper: 2)
+  num_workers: 4
+  augment:
+    resize_range: [-0.03, 0.03]
+    rotate_range: [0.0, 0.0]
+    crop_h_range: [0.0, 0.0]
+    image_flip: true
+    bev_flip_x_prob: 0.0
+    bev_flip_y_prob: 0.5
+
+model:
+  num_classes: 18
+  sparse_backend: torch
+  image:
+    depth: 50
+    pretrained: torchvision         # ImageNet ResNet-50 (the legacy resnet50-19c8e357.pth)
+    fpn_channels: 128
+    checkpointing: true
+  voxel:
+    feat_channels: [32, 32]
+    fusion_mid_channels: 64         # point fusion only (fusion.type: point)
+    fusion_out_channels: 32
+  fusion:
+    type: deformable                # voxels attend to the cameras; "point" = the paper's per-point sampling
+    embed_dim: 128
+    heads: 4
+    points: 4                       # sampling points per head and FPN level
+    levels: [0, 1, 2, 3]            # FPN strides 4, 8, 16, 32
+    decoder_strides: [8]            # decoder levels that see the images before pruning
+    final: true                     # image context for the semantic head
+    final_channels: 32
+    depth_aware: true               # weigh cameras by the depth head's p(surface at this voxel)
+  depth:
+    enabled: true                   # depth head, supervised by projected LiDAR (no labels needed)
+    level: 1                        # FPN stride 8
+    bins: [1.0, 61.0, 0.5]          # metres: min, max, step
+    mid_channels: 128
+  backbone:
+    in_planes: 32
+    planes: [64, 128, 256, 512]
+    blocks: [2, 2, 2, 2]
+    se_reduction: 16                # paper: SE modules in the sparse U-Net (0 disables)
+  decoder:
+    out_channels: 18
+    upsample_kernels: [4, 4, 2]
+    head_hidden: 36
+
+render:
+  rays_per_view: 4096
+  step: 0.2
+  min_coverage: 0.05
+  opacity_weight: 0.1
+  sky_as_free: true
+
+loss:
+  bce_weight: 1.0                   # paper lambda_2
+  ce_weight: 0.5                    # paper lambda_1 (3D CE)
+  render_weight: 0.5                # paper lambda_1 (2D CE)
+  teacher_weight: 0.5
+  voted_ce_weight: 0.5              # 3D CE on classes voted from 2D pseudo-labels (zero-label)
+  depth_weight: 1.0                 # depth head vs projected LiDAR; 0 disables
+  class_weights:
+    type: effective_number          # gap #14
+    beta: 0.999                     # on mean voxels per frame; see docs/training.md
+
+train:
+  epochs: 30
+  optimizer: adam                   # paper: Adam, lr 1e-4, cosine
+  lr: 1.0e-4
+  weight_decay: 0.0
+  warmup_iters: 200
+  warmup_ratio: 0.1
+  min_lr_ratio: 1.0e-3
+  amp: false
+  log_interval: 50
+  eval_interval: 5
+
+eval:
+  use_camera_mask: true
+  batch_size: 1

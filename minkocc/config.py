@@ -1,0 +1,409 @@
+"""Typed configuration loaded from YAML.
+
+A YAML file may name a ``_base_`` file (relative path) whose values it
+overrides. Command-line overrides use dotted keys, e.g.
+``train.lr=2e-4 data.batch_size=4``. Unknown keys are errors, so typos fail
+loudly instead of silently falling back to defaults.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import typing
+from dataclasses import dataclass, field
+from typing import Any
+
+import yaml
+
+from .constants import CAMERA_NAMES
+
+# ---------------------------------------------------------------------------
+# Sections
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class GridConfig:
+    range_min: tuple[float, float, float] = (-40.0, -40.0, -1.0)
+    voxel_size: float = 0.4
+    shape: tuple[int, int, int] = (200, 200, 16)
+
+
+@dataclass
+class PhotometricConfig:
+    prob: float = 0.5
+    brightness_delta: float = 16.0
+    contrast_range: tuple[float, float] = (0.8, 1.2)
+    saturation_range: tuple[float, float] = (0.8, 1.2)
+    hue_delta: float = 9.0
+
+
+@dataclass
+class AugmentConfig:
+    resize_range: tuple[float, float] = (-0.03, 0.03)  # added to the base scale
+    rotate_range: tuple[float, float] = (0.0, 0.0)  # degrees
+    crop_h_range: tuple[float, float] = (0.0, 0.0)  # fraction cut from the bottom
+    image_flip: bool = True
+    photometric: PhotometricConfig = field(default_factory=PhotometricConfig)
+    bev_flip_x_prob: float = 0.0
+    bev_flip_y_prob: float = 0.5
+    point_jitter_std: float = 0.01
+    point_jitter_clip: float = 0.05
+
+
+@dataclass
+class DataConfig:
+    root: str = "data/nuscenes"
+    train_info: str = "data/nuscenes/minkocc_infos_train.pkl"
+    val_info: str = "data/nuscenes/minkocc_infos_val.pkl"
+    cameras: tuple[str, ...] = CAMERA_NAMES
+    image_size: tuple[int, int] = (384, 704)  # network input (H, W)
+    original_image_size: tuple[int, int] = (900, 1600)
+    num_sweeps: int = 1  # LiDAR sweeps including the keyframe
+    intensity_scale: float = 1.0 / 255.0
+    # Dense Occ3D labels: {occ3d_dir}/{scene_name}/{token}/labels.npz
+    occ3d_dir: str = "data/nuscenes/gts"
+    # LiDAR-accumulation targets from scripts/build_lidar_targets.py
+    lidar_target_dir: str = "data/nuscenes/minkocc/lidar_targets"
+    # 2D pseudo-labels; fields: root, cam, stem (image file name without extension)
+    sup2d_template: str = "{root}/minkocc/pseudo2d_ds4/{cam}/{stem}.npz"
+    sup2d_label_space: str = "occ3d"  # "occ3d" or "legacy_gsam18"
+    sup2d_downsample: int = 4  # resolution of the label maps fed to the renderer
+    # Labelled / unlabelled split (scene level, saved to disk).
+    split_file: str = "data/nuscenes/minkocc/splits/semi_0.10_seed0.json"
+    labelled_ratio: float = 0.1
+    split_seed: int = 0
+    # Treat voxels outside Occ3D's camera mask as unknown (not free).
+    ignore_unobserved: bool = True
+    batch_size: int = 2  # per GPU
+    num_workers: int = 4
+    augment: AugmentConfig = field(default_factory=AugmentConfig)
+
+
+@dataclass
+class ImageEncoderConfig:
+    depth: int = 50
+    pretrained: str = "torchvision"  # "torchvision", a .pth path, or "" for random init
+    fpn_channels: int = 128
+    frozen_bn: bool = True
+    checkpointing: bool = True
+
+
+@dataclass
+class VoxelEncoderConfig:
+    feat_channels: tuple[int, ...] = (32, 32)
+    # Point sampling fusion (model.fusion.type = "point", the paper's MVX-Net style).
+    fusion_mid_channels: int = 64
+    fusion_out_channels: int = 32
+    fusion_levels: tuple[int, ...] = (0, 1, 2, 3, 4)
+    use_image: bool = True  # false: LiDAR only (no image encoder, fusion or depth head)
+
+
+@dataclass
+class FusionConfig:
+    """Camera-LiDAR fusion (see minkocc/models/fusion.py)."""
+
+    # "deformable": voxels attend to the cameras with deformable cross-attention,
+    # at the input voxels, chosen decoder levels and the final voxels.
+    # "point": the paper's fusion, image features sampled at each LiDAR point.
+    type: str = "deformable"
+    embed_dim: int = 128
+    heads: int = 4
+    points: int = 4  # sampling points per head and FPN level
+    levels: tuple[int, ...] = (0, 1, 2, 3)  # FPN levels (strides 4, 8, 16, 32)
+    ffn_ratio: int = 2
+    decoder_strides: tuple[int, ...] = (
+        8,
+    )  # decoder levels fused before their occupancy classifier
+    final: bool = True  # image context for the final voxels, fed to the semantic head
+    final_channels: int = 32
+    # Weigh each camera's features by the depth head's probability that the
+    # voxel is the surface seen at that pixel (needs model.depth.enabled).
+    depth_aware: bool = True
+
+
+@dataclass
+class DepthConfig:
+    """Per-pixel depth distribution supervised by projected LiDAR (no labels needed)."""
+
+    enabled: bool = True
+    level: int = 1  # FPN level of the depth head (stride 8)
+    bins: tuple[float, float, float] = (1.0, 61.0, 0.5)  # min, max, step (metres)
+    mid_channels: int = 128
+
+
+@dataclass
+class SparseBackboneConfig:
+    in_planes: int = 32
+    planes: tuple[int, ...] = (64, 128, 256, 512)
+    blocks: tuple[int, ...] = (2, 2, 2, 2)
+    se_reduction: int = 0  # 0 disables Squeeze-and-Excite
+
+
+@dataclass
+class DecoderConfig:
+    out_channels: int = 18
+    upsample_kernels: tuple[int, ...] = (4, 4, 2)  # deepest first
+    head_hidden: int = 36
+
+
+@dataclass
+class ModelConfig:
+    num_classes: int = 18
+    image: ImageEncoderConfig = field(default_factory=ImageEncoderConfig)
+    voxel: VoxelEncoderConfig = field(default_factory=VoxelEncoderConfig)
+    backbone: SparseBackboneConfig = field(default_factory=SparseBackboneConfig)
+    decoder: DecoderConfig = field(default_factory=DecoderConfig)
+    fusion: FusionConfig = field(default_factory=FusionConfig)
+    depth: DepthConfig = field(default_factory=DepthConfig)
+    sparse_backend: str = "torch"
+
+
+@dataclass
+class RenderConfig:
+    rays_per_view: int = 4096  # pixels sampled per camera and step
+    step: float = 0.2  # ray-marching step in metres
+    min_conf: float = 0.0  # ignore pixels below this confidence
+    # Pixels whose rendered coverage is below this give no semantic loss
+    # (there is nothing on the ray to label).
+    min_coverage: float = 0.05
+    opacity_weight: float = 0.1  # coverage term: labelled pixel -> opaque, sky -> clear
+    sky_as_free: bool = True
+
+
+@dataclass
+class ClassWeightConfig:
+    type: str = "effective_number"  # "none" or "effective_number"
+    beta: float = 0.999
+    counts_file: str = "data/nuscenes/minkocc/class_counts.json"
+
+
+@dataclass
+class LossConfig:
+    bce_weight: float = 1.0  # lambda_2 in the paper
+    ce_weight: float = 0.5  # lambda_1, 3D semantic CE
+    render_weight: float = 0.5  # lambda_1, 2D rendered CE
+    teacher_weight: float = 0.5  # CE on teacher pseudo-labels
+    voted_ce_weight: float = 0.5  # 3D CE on classes voted into the LiDAR targets
+    depth_weight: float = 1.0  # depth-bin CE of the depth head against projected LiDAR
+    class_weights: ClassWeightConfig = field(default_factory=ClassWeightConfig)
+
+
+@dataclass
+class PhaseConfig:
+    """One stage of the training schedule, active until ``until_epoch`` (exclusive)."""
+
+    name: str = "main"
+    until_epoch: int = 30
+    sampler: str = "all"  # "labelled", "all" or "mixed"
+    labelled_per_batch: int = 1  # for "mixed"
+    occ3d: bool = True  # labelled frames use Occ3D labels (BCE + 3D CE)
+    lidar: bool = False  # frames without Occ3D supervision use LiDAR targets for BCE
+    # ... and the classes voted from 2D pseudo-labels into those targets (3D CE);
+    # needs targets built with scripts/build_lidar_targets.py --semantics.
+    lidar_semantics: bool = False
+    render: bool = False  # 2D rendering loss against pseudo-labels
+    teacher: bool = False  # 3D pseudo-labels from the EMA teacher on unlabelled frames
+    grad_clip: float = 5.0
+
+
+@dataclass
+class TeacherConfig:
+    momentum: float = 0.999
+    threshold: float = 0.7
+
+
+@dataclass
+class TrainConfig:
+    work_dir: str = "work_dirs/minkocc"
+    load_from: str = ""  # initial model weights (a checkpoint from this codebase)
+    epochs: int = 30
+    optimizer: str = "adam"  # "adam" or "adamw"
+    lr: float = 1e-4
+    weight_decay: float = 0.0
+    warmup_iters: int = 200
+    warmup_ratio: float = 0.1
+    min_lr_ratio: float = 1e-3
+    amp: bool = False
+    seed: int = 0
+    log_interval: int = 50
+    eval_interval: int = 5  # epochs; 0 disables periodic evaluation
+    max_iters_per_epoch: int = 0  # 0 = full epoch (for smoke tests)
+    wandb_project: str = ""
+    find_unused_parameters: bool = True
+    phases: list[PhaseConfig] = field(default_factory=lambda: [PhaseConfig()])
+    teacher: TeacherConfig = field(default_factory=TeacherConfig)
+
+
+@dataclass
+class EvalConfig:
+    use_camera_mask: bool = True
+    max_samples: int = 0  # 0 = whole split
+    batch_size: int = 1
+    rayiou: bool = True  # also report RayIoU (SparseOcc protocol)
+    # Reproduce the original release: ground truth outside the camera mask set
+    # to free before ray casting (not the standard protocol).
+    rayiou_legacy_gt_camera_mask: bool = False
+
+
+@dataclass
+class Config:
+    grid: GridConfig = field(default_factory=GridConfig)
+    data: DataConfig = field(default_factory=DataConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    render: RenderConfig = field(default_factory=RenderConfig)
+    loss: LossConfig = field(default_factory=LossConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+    eval: EvalConfig = field(default_factory=EvalConfig)
+
+    def to_dict(self) -> dict:
+        return _to_builtin(dataclasses.asdict(self))
+
+
+# ---------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------
+
+
+def _to_builtin(obj):
+    if isinstance(obj, dict):
+        return {k: _to_builtin(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_to_builtin(v) for v in obj]
+    return obj
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _read_yaml(path: str) -> dict:
+    with open(path) as f:
+        data = yaml.safe_load(f) or {}
+    base = data.pop("_base_", None)
+    if base:
+        base_path = os.path.join(os.path.dirname(path), base)
+        data = _deep_merge(_read_yaml(base_path), data)
+    return data
+
+
+def _convert(tp, value, where: str):
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if dataclasses.is_dataclass(tp):
+        if not isinstance(value, dict):
+            raise TypeError(f"{where}: expected a mapping, got {value!r}")
+        return _build(tp, value, where)
+    if origin in (list, tuple):
+        if not isinstance(value, list | tuple):
+            raise TypeError(f"{where}: expected a list, got {value!r}")
+        if origin is tuple and args and args[-1] is not Ellipsis:
+            if len(args) != len(value):
+                raise TypeError(f"{where}: expected {len(args)} items, got {len(value)}")
+            return tuple(_convert(a, v, where) for a, v in zip(args, value))
+        inner = args[0] if args else Any
+        items = [_convert(inner, v, where) for v in value]
+        return tuple(items) if origin is tuple else items
+    if tp is float:
+        if isinstance(value, bool):
+            raise TypeError(f"{where}: expected float, got bool")
+        if isinstance(value, int | float):
+            return float(value)
+        if isinstance(value, str):
+            # YAML 1.1 reads "1e-4" (no dot) as a string.
+            try:
+                return float(value)
+            except ValueError:
+                pass
+        raise TypeError(f"{where}: expected float, got {value!r}")
+    if tp is int and isinstance(value, bool):
+        raise TypeError(f"{where}: expected int, got bool")
+    if tp is bool and not isinstance(value, bool):
+        raise TypeError(f"{where}: expected bool, got {value!r}")
+    if tp in (int, str) and not isinstance(value, tp):
+        raise TypeError(f"{where}: expected {tp.__name__}, got {value!r}")
+    return value
+
+
+def _build(cls, values: dict, where: str = ""):
+    hints = typing.get_type_hints(cls)
+    names = {f.name for f in dataclasses.fields(cls)}
+    unknown = set(values) - names
+    if unknown:
+        raise KeyError(f"unknown config keys at '{where or 'root'}': {sorted(unknown)}")
+    kwargs = {}
+    for name, value in values.items():
+        kwargs[name] = _convert(hints[name], value, f"{where}.{name}" if where else name)
+    return cls(**kwargs)
+
+
+def _apply_override(data: dict, dotted: str):
+    if "=" not in dotted:
+        raise ValueError(f"override must look like key=value, got {dotted!r}")
+    key, raw = dotted.split("=", 1)
+    value = yaml.safe_load(raw)
+    node = data
+    parts = key.split(".")
+    for part in parts[:-1]:
+        node = node.setdefault(part, {})
+    node[parts[-1]] = value
+
+
+def load_config(path: str | None = None, overrides: list[str] | None = None) -> Config:
+    data = _read_yaml(path) if path else {}
+    for item in overrides or []:
+        _apply_override(data, item)
+    cfg = _build(Config, data)
+    _validate(cfg)
+    return cfg
+
+
+def _validate(cfg: Config) -> None:
+    phases = cfg.train.phases
+    if not phases:
+        raise ValueError("train.phases must not be empty")
+    last = 0
+    for p in phases:
+        if p.until_epoch <= last:
+            raise ValueError("train.phases must have increasing until_epoch")
+        if p.sampler not in ("labelled", "all", "mixed"):
+            raise ValueError(f"unknown sampler {p.sampler!r}")
+        if p.sampler == "mixed" and not 0 < p.labelled_per_batch <= cfg.data.batch_size:
+            raise ValueError("labelled_per_batch must be in [1, batch_size]")
+        if p.lidar_semantics and not p.lidar:
+            raise ValueError(f"phase {p.name!r}: lidar_semantics needs lidar: true")
+        last = p.until_epoch
+    if last < cfg.train.epochs:
+        raise ValueError("the last phase must cover train.epochs")
+    if cfg.data.sup2d_label_space not in ("occ3d", "legacy_gsam18"):
+        raise ValueError(f"unknown sup2d_label_space {cfg.data.sup2d_label_space!r}")
+    m = cfg.model
+    if m.fusion.type not in ("deformable", "point"):
+        raise ValueError(f"unknown model.fusion.type {m.fusion.type!r}")
+    if m.fusion.type == "deformable" and m.voxel.use_image:
+        if m.fusion.depth_aware and not m.depth.enabled:
+            raise ValueError("model.fusion.depth_aware needs model.depth.enabled (or set it false)")
+        if m.fusion.embed_dim % m.fusion.heads:
+            raise ValueError("model.fusion.embed_dim must be divisible by model.fusion.heads")
+        n = len(m.backbone.planes)
+        allowed = {2**i for i in range(1, n)}  # decoder levels before the final one
+        bad = set(m.fusion.decoder_strides) - allowed
+        if bad:
+            raise ValueError(f"model.fusion.decoder_strides {sorted(bad)} not in {sorted(allowed)}")
+    lo, hi, step = m.depth.bins
+    if m.depth.enabled and not (0 < lo < hi and step > 0):
+        raise ValueError("model.depth.bins must be (min > 0, max > min, step > 0)")
+
+
+def phase_for_epoch(cfg: Config, epoch: int) -> PhaseConfig:
+    for p in cfg.train.phases:
+        if epoch < p.until_epoch:
+            return p
+    return cfg.train.phases[-1]

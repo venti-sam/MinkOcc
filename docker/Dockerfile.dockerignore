@@ -1,0 +1,8 @@
+# Build context for docker/Dockerfile: only the files it reads. BuildKit uses this file instead of a repo-level
+# .dockerignore when building with -f docker/Dockerfile, so data/, work_dirs/ and checkpoints are never sent.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!minkocc
+**/__pycache__

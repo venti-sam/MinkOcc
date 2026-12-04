@@ -1,0 +1,161 @@
+"""Sparse ResNet encoder and generative decoder (Mink-GenUNet).
+
+The decoder grows voxels with generative transposed convolutions and prunes
+them with a per-level occupancy classifier. During training, voxels that are
+occupied in the target are always kept at the intermediate levels, so the
+finer levels can learn from them even before the classifier is accurate.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+
+from ..config import DecoderConfig, SparseBackboneConfig
+from ..sparse import (
+    SparseBatchNorm,
+    SparseConv3d,
+    SparseGenerativeConvTranspose3d,
+    SparseLinear,
+    SparseReLU,
+    SparseSqueezeExcite,
+    SparseTensor,
+)
+
+
+class BasicBlock(nn.Module):
+    def __init__(self, in_planes: int, planes: int, stride: int = 1, se_reduction: int = 0):
+        super().__init__()
+        self.conv1 = SparseConv3d(in_planes, planes, 3, stride)
+        self.bn1 = SparseBatchNorm(planes)
+        self.conv2 = SparseConv3d(planes, planes, 3, 1)
+        self.bn2 = SparseBatchNorm(planes)
+        self.relu = SparseReLU()
+        self.se = SparseSqueezeExcite(planes, se_reduction) if se_reduction > 0 else None
+        self.downsample = None
+        if stride != 1 or in_planes != planes:
+            self.downsample = nn.Sequential(
+                SparseConv3d(in_planes, planes, 1, stride), SparseBatchNorm(planes)
+            )
+
+    def forward(self, x: SparseTensor) -> SparseTensor:
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        if self.se is not None:
+            out = self.se(out)
+        identity = self.downsample(x) if self.downsample is not None else x
+        return self.relu(out + identity)
+
+
+class SparseResNetEncoder(nn.Module):
+    """Stem (stride 1) followed by stages that each halve the resolution."""
+
+    def __init__(self, in_channels: int, cfg: SparseBackboneConfig):
+        super().__init__()
+        self.stem = nn.Sequential(
+            SparseConv3d(in_channels, cfg.in_planes, 3, 1),
+            SparseBatchNorm(cfg.in_planes),
+            SparseReLU(),
+        )
+        self.stages = nn.ModuleList()
+        in_planes = cfg.in_planes
+        for planes, blocks in zip(cfg.planes, cfg.blocks):
+            layers = [BasicBlock(in_planes, planes, 2, cfg.se_reduction)]
+            layers += [BasicBlock(planes, planes, 1, cfg.se_reduction) for _ in range(blocks - 1)]
+            self.stages.append(nn.Sequential(*layers))
+            in_planes = planes
+        self.out_channels = tuple(cfg.planes)
+
+    def forward(self, x: SparseTensor) -> list[SparseTensor]:
+        x = self.stem(x)
+        outs = []
+        for stage in self.stages:
+            x = stage(x)
+            outs.append(x)
+        return outs
+
+
+def _up_block(cin: int, cout: int, kernel: int) -> nn.Sequential:
+    return nn.Sequential(
+        SparseGenerativeConvTranspose3d(cin, cout, kernel, 2),
+        SparseBatchNorm(cout),
+        SparseReLU(),
+        SparseConv3d(cout, cout, 3, 1),
+        SparseBatchNorm(cout),
+        SparseReLU(),
+    )
+
+
+@dataclass
+class DecoderLevel:
+    coords: torch.Tensor  # (N, 4) coordinates the classifier scored
+    stride: int
+    logits: torch.Tensor  # (N,) occupancy logits
+
+
+@dataclass
+class DecoderOutput:
+    final: SparseTensor  # pruned full-resolution voxels
+    final_occ_logits: torch.Tensor  # (N_final,) occupancy logit of each kept voxel
+    levels: list[DecoderLevel]
+
+
+class GenerativeDecoder(nn.Module):
+    """Args:
+    fusers: optional {stride: module} applied to that level's voxels (with the
+        camera context) before its occupancy classifier.
+    """
+
+    def __init__(
+        self,
+        in_channels: tuple[int, ...],
+        cfg: DecoderConfig,
+        fusers: dict[int, nn.Module] | None = None,
+    ):
+        super().__init__()
+        self.fusers = nn.ModuleDict({str(s): m for s, m in (fusers or {}).items()})
+        n = len(in_channels)
+        if len(cfg.upsample_kernels) != n - 1:
+            raise ValueError("need one upsample kernel per decoder level")
+        self.up = nn.ModuleList()
+        self.cls = nn.ModuleList()
+        for idx, i in enumerate(range(n - 1, 0, -1)):
+            self.up.append(_up_block(in_channels[i], in_channels[i - 1], cfg.upsample_kernels[idx]))
+            self.cls.append(SparseLinear(in_channels[i - 1], 1))
+        self.final = _up_block(in_channels[0], cfg.out_channels, 2)
+        self.final_cls = SparseLinear(cfg.out_channels, 1)
+        self.out_channels = cfg.out_channels
+
+    @staticmethod
+    def _prune(x: SparseTensor, keep: torch.Tensor) -> SparseTensor:
+        # If nothing passes (early in training) keep everything, as the original did.
+        return x.prune(keep) if bool(keep.any()) else x
+
+    def forward(
+        self,
+        feats: list[SparseTensor],
+        keep_fn: Callable[[torch.Tensor, int], torch.Tensor] | None = None,
+        context=None,
+    ) -> DecoderOutput:
+        out = feats[-1]
+        levels: list[DecoderLevel] = []
+        for idx, i in enumerate(range(len(feats) - 1, 0, -1)):
+            out = self.up[idx](out) + feats[i - 1]
+            if context is not None and str(out.stride) in self.fusers:
+                out = self.fusers[str(out.stride)](out, context)
+            logits = self.cls[idx](out).feats[:, 0]
+            levels.append(DecoderLevel(out.coords, out.stride, logits))
+            keep = logits.detach() > 0
+            if self.training and keep_fn is not None:
+                keep = keep | keep_fn(out.coords, out.stride)
+            out = self._prune(out, keep)
+        out = self.final(out)
+        logits = self.final_cls(out).feats[:, 0]
+        levels.append(DecoderLevel(out.coords, out.stride, logits))
+        keep = logits.detach() > 0
+        if bool(keep.any()):
+            out, logits = out.prune(keep), logits[keep]
+        return DecoderOutput(out, logits, levels)

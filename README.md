@@ -1,295 +1,182 @@
+# MinkOcc
 
-# MinkOcc: A 3D Occupancy Prediction Framework
+Label-efficient semantic occupancy prediction on Occ3D-nuScenes from LiDAR and
+cameras ([arXiv 2504.02270](https://arxiv.org/abs/2504.02270)).
 
-MinkOcc is a high-performance, [MinkowskiEngine](https://github.com/NVIDIA/MinkowskiEngine)-based framework for **3D Occupancy Prediction** from a **Bird's-Eye-View (BEV)** perspective. It is designed for multi-camera 3D perception tasks and builds upon the robust foundations of BEV-style object detection.
+This is version 2 of the code base. It replaces the mmdet3d/mmcv fork with a
+small PyTorch package that only does MinkOcc, and fixes the alignment and
+semi-supervision problems found in the gap analysis (see
+[docs/upgrade_status.md](docs/upgrade_status.md)). On top of that:
 
-This guide provides a streamlined setup process using Docker, which is the recommended method for ensuring a consistent and reproducible environment.
+* **Camera-LiDAR fusion by deformable cross-attention.** Sparse voxels query
+  all cameras at several FPN scales, at the input, inside the decoder (so
+  completed voxels without LiDAR points see the images too) and before the
+  semantic head. The paper's per-point fusion is still available
+  (`model.fusion.type: point`).
+* **A depth head supervised by projected LiDAR.** It needs no labels, and its
+  depth distribution makes the attention occlusion-aware.
+* **Zero-label training.** Per-voxel classes are voted from 2D pseudo-labels
+  over every view of a scene, and moving objects are found without 3D boxes,
+  so no human labels are needed at all (`configs/minkocc_zero.yaml`).
 
----
+The 10% semi-supervised baseline has **not** been re-run on nuScenes yet.
+Everything is tested on synthetic data with known geometry (CPU), but nothing
+here has been trained on real data.
 
-### Quick Start Guide
-
-1.  **Setup:** [Use Docker (Recommended)](#1-setup-with-docker-recommended)
-2.  **Data:** [Prepare Datasets & Checkpoints](#2-data-and-model-preparation)
-3.  **Training:** [Run Training](#3-training)
-4.  **Evaluation:** [Evaluate a Model](#4-evaluation-and-visualization)
-
----
-
-## 1. Setup with Docker (Recommended)
-
-Using Docker is highly recommended as it automatically handles all CUDA, PyTorch, and other dependency conflicts.
-
-#### Useful Scripts: Managing the Container
-
-These scripts, located in the `MinkOcc/docker/` directory, are your primary tools for managing the development environment.
-
-```shell
-# Start the container in detached mode
-./start_container.sh
-
-# Join the container's interactive shell
-./join_container.sh
-
-# Stop the container when you are finished
-./stop_container.sh
+```
+minkocc/
+  config.py            typed dataclass config, YAML with _base_ inheritance, dotted overrides
+  geometry.py          poses, Occ3D grid, BEV flips, image augmentation matrices, rays
+  data/                dataset, semi-supervised batch sampler, scene splits, 2D labels
+  sparse/              sparse tensors and convolutions, pluggable backends (pure PyTorch default)
+  models/              image encoder, voxel encoder, deformable camera fusion + depth head,
+                       sparse U-Net, MinkOcc, EMA teacher
+  targets.py           per-sample 3D targets: free / occupied / unknown
+  losses.py            BCE, 3D CE, rendering loss, class weights
+  rendering.py         differentiable ray marching through sparse semantic voxels
+  lidar_accumulation.py  LiDAR occupancy targets for unlabelled frames
+  label_lifting.py     2D pseudo-labels voted into 3D voxel classes (zero-label targets)
+  eval/                Occ3D mIoU and RayIoU (pure PyTorch)
+  engine/              trainer (DDP, AMP, phases, checkpoints)
+  cli/                 minkocc-train, minkocc-eval
+configs/               YAML experiments
+docker/                dev/training image; start.sh, join.sh, stop.sh
+scripts/               data preparation and sanity checks
+tests/                 unit and end-to-end tests (synthetic nuScenes-like scene)
+docs/                  conventions, data preparation, training notes
 ```
 
-### Option A: Pull Pre-built Image
+## Install
 
-A pre-built image is available on Docker Hub, allowing you to skip the build process entirely.
-
-```shell
-# Pull the pre-built image from Docker Hub
-docker pull cyadestiny/minkocc-dev:v3.0
-
-# Proceed to 'Starting and Managing the Container'
-```
-
-### Option B: Build Docker Image from Source
-
-If you need to make custom modifications, you can build the Docker image yourself.
-
-```shell
-# (Run on your host machine, inside the 'MinkOcc/docker' directory)
-cd docker
-./build_image.sh
-```
-
-#### Final Installation Steps (Inside the Container)
-
-After building the image and entering the container with `./join_container.sh`, you must run two final installation scripts. These scripts are located in the `/workspace/` directory.
-
-1.  **Install MinkowskiEngine**
-    This script clones and installs the specific version of MinkowskiEngine required for this project.
-    ```bash
-    # (Run this command INSIDE the container)
-    /workspace/necessary_patches/install_me_cuda.sh
-    ```
-
-2.  **Apply PyTorch3D Pulsar Patch**
-    The Pulsar renderer used by PyTorch3D requires a patch to function correctly. This script applies the necessary changes.
-    ```bash
-    # (Run this command INSIDE the container)
-    /workspace/necessary_patches/patch_pytorch3d_pulsar.sh
-    ```
-
----
-
-### Common Issues & Fixes
-
-#### Issue: `mmcv` CUDA implementation not found
-
-If you encounter an error like `RuntimeError: nms_impl: implementation for device cuda:0 not found.`, it means `mmcv` was not installed with the correct CUDA support.
-
-#### Fix:
-
-Run the following commands inside the container to reinstall it with the proper compilation flags.
+Python 3.10+, PyTorch 2.1+. No compiled extensions are needed.
 
 ```bash
-# 1. Uninstall any existing mmcv versions
-pip uninstall -y mmcv mmcv-full
-
-# 2. Reinstall mmcv-full with the correct CUDA and PyTorch versions
-pip install mmcv-full==1.5.2 -f https://download.openmmlab.com/mmcv/dist/cu117/torch1.13.1/index.html
+pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for wandb
+pytest                                 # ~1 minute on CPU
 ```
 
----
+### Docker
 
-## 2. Data and Model Preparation
+A dev/training container (PyTorch 2.7, CUDA 12.8, all extras installed; the
+repo is bind-mounted, so code changes need no rebuild):
 
-### Step 2.1: Dataset Setup (nuScenes)
-
-First, download the official **nuScenes dataset** (v1.0-trainval or v1.0-mini) and the pre-computed **Ground Truth (GTS) voxels** from the CVPR2023-3D-Occupancy-Prediction challenge.
-
-Arrange your data using the following directory structure:
-
-```
-MinkOcc/
-├── data/
-│   └── nuscenes/
-│       ├── v1.0-trainval/  # <- nuScenes data (maps, samples, sweeps, etc.)
-│       └── gts/            # <- Downloaded Ground Truth voxels
-└── ...
+```bash
+NUSCENES_DIR=/path/to/nuscenes docker/start.sh   # build the image, (re)create the container "minkocc"
+docker/join.sh                                   # shell inside it, as you (-r for root)
+docker/stop.sh                                   # stop it (join.sh starts it again)
 ```
 
-#### Mounting External Datasets
+`NUSCENES_DIR` (with Occ3D's `gts/` inside it, if you have it) is mounted at
+`data/nuscenes`, where the configs expect it. Leave it unset if `data/` is
+already a symlink into `~/data`, which is mounted at the same path. The
+container runs as your UID with all GPUs and host IPC. Hugging Face and
+torchvision downloads live in the `minkocc-cache` volume, so a rebuild keeps
+them. `WANDB_API_KEY` is passed through if it is set.
 
-For large datasets, it is recommended to mount them from an external drive instead of copying them into the Docker container. To do this, modify the `volumes` section of your `docker-compose.yml` file.
+## Data
 
-**Example:**
+Expected layout (nuScenes v1.0-trainval plus the Occ3D-nuScenes `gts`):
 
-```yaml
-# In docker-compose.yml
-services:
-  minkocc-dev:
-    # ... other configurations
-    volumes:
-      # Mounts your external drive's nuScenes path to the expected location inside the container
-      - /media/your_user/external_drive/nuscenes:/workspace/data/nuscenes:rw
-      # ... other volumes
+```
+data/nuscenes/
+  samples/ sweeps/ v1.0-trainval/
+  gts/<scene_name>/<sample_token>/labels.npz      # Occ3D: semantics, mask_lidar, mask_camera
 ```
 
-### Step 2.2: Generate 2D Pseudo-Labels
+Zero-label training (`minkocc_zero.yaml`) does not read Occ3D at all: without
+`gts/` it trains and skips evaluation. Occ3D is needed to evaluate, and for
+the semi- and fully supervised configs. See
+[docs/data.md](docs/data.md#what-to-download).
 
-You can enhance training with 2D pseudo-labels generated using a segmentation model.
+Preparation, in order (details in [docs/data.md](docs/data.md)):
 
-1.  **Generate 2D Labels:** Use the provided Hugging Face script based on Grounded-Segment-Anything to generate segmentation masks. The labels should correspond to the following classes:
-    ```python
-    class_names_2d = [
-        "background", "barrier", "bicycle", "bus", "sedan",
-        "motorcycle", "crane", "highway", "people", "traffic_cone",
-        "sidewalk", "truck", "building", "overhead bridge", "pole",
-        "billboard", "tree", "sky",
-    ]
-    ```
-
-2.  **Hugging Face Notebook:** The generation script can be found in the official repository: [grounded_sam.ipynb](https://github.com/IDEA-Research/Grounded-Segment-Anything/blob/main/grounded_sam.ipynb).
-
-3.  **Directory Structure:** Place the generated 2D pseudo-labels in a corresponding `*_SAM` directory for each camera. For example, labels for `CAM_BACK` should be placed in `CAM_BACK_SAM`.
-
-    ```
-    MinkOcc/
-    └── data/
-        └── nuscenes/
-            ├── samples/
-            │   ├── CAM_BACK/
-            │   └── CAM_BACK_SAM/      # <- Pseudo-labels for CAM_BACK
-            │   ├── CAM_FRONT/
-            │   └── CAM_FRONT_SAM/     # <- Pseudo-labels for CAM_FRONT
-            │   # ... and so on for all camera angles
-            ├── v1.0-trainval/
-            └── gts/
-    ```
-
-### Step 2.3: Download Pretrained Backbone
-
-The model requires a ResNet50 backbone pretrained on ImageNet for image feature extraction.
-
-```shell
-# (Run on your host machine)
-mkdir -p pretrained_checkpoints
-wget https://download.pytorch.org/models/resnet50-0676ba61.pth -O pretrained_checkpoints/resnet50-0676ba61.pth
+```bash
+python scripts/create_infos.py --root data/nuscenes --version v1.0-trainval
+python scripts/make_split.py configs/minkocc_semi10.yaml               # fixed 10% scene split
+python scripts/build_lidar_targets.py configs/minkocc_semi10.yaml --device cuda
+python scripts/generate_pseudo_labels.py configs/minkocc_semi10.yaml   # Grounding-DINO + SAM
+python scripts/sanity_check.py configs/minkocc_semi10.yaml --augment   # check alignment
 ```
 
-### Step 2.4: Generate Dataset Info Files (.pkl)
+Existing full-resolution pseudo-labels from the first release can be
+converted instead of regenerated with `scripts/downsample_pseudo_labels.py`.
 
-Finally, preprocess the nuScenes data to generate the pickle files required for training and evaluation.
+For zero-label training, build the LiDAR targets after the pseudo-labels,
+with voted classes and box-free dynamics:
 
-```shell
-# (Run this command INSIDE the container)
-
-# For the full v1.0-trainval dataset
-python tools/create_data_bevdet.py --data-root ./data/nuscenes --version v1.0-trainval --info-prefix minkoccv3-nuscenes-full
-
-# For the mini dataset
-python tools/create_data_bevdet.py --data-root ./data/nuscenes --version v1.0-mini --info-prefix minkoccv3-nuscenes-mini
+```bash
+python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml
+python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --dynamic semantic --semantics --device cuda
 ```
 
----
+## Train and evaluate
 
-## 3. Training
+```bash
+minkocc-train configs/minkocc_semi10.yaml
+torchrun --nproc_per_node 8 -m minkocc.cli.train configs/minkocc_semi10.yaml
+minkocc-train configs/minkocc_semi10.yaml train.lr=2e-4 data.batch_size=1   # dotted overrides
+minkocc-train configs/minkocc_semi10.yaml --resume auto
 
-Use the `tools/train.py` script to start training. All configurations are located in the `configs/bevdet_occ/` directory. Before starting, review the config file (`minkoccv3_full.py`) to adjust parameters like supervision level, batch size, and learning rate.
-
-```shell
-# (Run all training commands INSIDE the container)
-
-# Train MinkOccV3 on a single GPU
-python tools/train.py configs/bevdet_occ/minkoccv3_full.py
-
-# Resume training from a checkpoint
-python tools/train.py configs/bevdet_occ/minkoccv3_full.py --resume-from /path/to/your/checkpoint.pth
-
-# Train on multiple GPUs (e.g., 2 GPUs)
-./tools/dist_train.sh configs/bevdet_occ/minkoccv3_full.py 2 --autoscale-lr
+minkocc-eval configs/minkocc_semi10.yaml work_dirs/minkocc_semi10/latest.pth
 ```
 
----
+Each run writes `config.yaml` (the resolved config), `train.log`, `log.jsonl`
+and checkpoints to `train.work_dir`. Evaluation reports the standard Occ3D
+mIoU (camera-mask voxels, for prediction and ground truth alike), geometry
+IoU and RayIoU (SparseOcc protocol).
 
-## 4. Evaluation and Visualization
+| Config | Use |
+|:--|:--|
+| `minkocc_semi10.yaml` | **Recommended 10% baseline.** Warm-up on labelled frames, then mixed batches (1 labelled + 1 unlabelled) with Occ3D, LiDAR-accumulation and rendering losses. |
+| `minkocc_semi10_teacher.yaml` | The above plus mean-teacher 3D pseudo-labels. |
+| `minkocc_semi10_paper.yaml` | The paper's two-stage protocol (supervised, then 2D CE + LiDAR BCE on all frames) and architecture (per-point fusion, no depth head). |
+| `minkocc_zero.yaml` | **No human labels.** LiDAR geometry, classes voted from 2D pseudo-labels, rendering, depth, then an EMA teacher. Occ3D is used only for evaluation. |
+| `minkocc_full.yaml` | Fully supervised upper bound. |
+| `minkocc_mini.yaml` | nuScenes-mini debugging run. |
 
-### Evaluation
+How each setting relates to the paper is in [docs/training.md](docs/training.md).
 
-Evaluate the model's performance using standard occupancy prediction metrics like Mean Intersection over Union (mIoU).
+## Conventions
 
-```shell
-# (Run this command INSIDE the container)
-# Usage: python tools/test.py [config_file] [checkpoint_file] --eval [metric] --metric-type [type]
+Every transform is a 4x4 column-vector matrix named `dst_from_src`. Points,
+labels, LiDAR targets and cameras are all expressed in the grid frame (the
+ego frame after any BEV flip), and image augmentation is folded into
+`img_from_grid`, so the model never needs to know which augmentation was
+applied. See [docs/conventions.md](docs/conventions.md).
 
-# Example evaluation
-python3 tools/test.py configs/bevdet_occ/minkoccv3_full.py \
-    ./work_dirs/minkoccv3_full/latest.pth \
-    --eval miou --metric-type rayiou
+## Sparse convolution backends
+
+`minkocc.sparse` implements sparse convolutions (Minkowski-style coordinate
+conventions, generative transposed convolutions) in plain PyTorch. This keeps
+installation trivial. On an RTX 5080, with a synthetic scene at full Occ3D size
+(6 cameras at 384x704, ~30k LiDAR points), a batch-2 training step takes about
+330-345 ms in fp32 and 280-300 ms with `train.amp=true`, using under 5 GiB.
+One inference frame takes about 95 ms, of which the image encoder is under
+20 ms. With the paper's per-point fusion and no depth head the step is about
+280 ms (fp32) and inference 88 ms. The sparse network dominates, so a faster
+library would help the real-time claim. Other libraries can be plugged in
+behind the same interface:
+
+```python
+from minkocc.sparse import register_backend, set_backend
+register_backend("mine", MyBackend())  # implements conv(feats, weight, kernel_map)
 ```
 
-### Visualization
+and selected with `model.sparse_backend=<name>`.
 
-To generate and save prediction visualizations, add the `--show-dir` flag to the test command.
-
-```shell
-# (Run this command INSIDE the container)
-python3 tools/test.py configs/bevdet_occ/minkoccv3_mini.py \
-    ./minkocc_checkpoint/epoch.pth \
-    --show-dir ./prediction_visuals \
-    --eval miou
-```
-
----
-
-## 5. Pretrained Models
-
-| Model | Config File | Checkpoint |
-|:---|:---|:---|
-| MinkOccV3 | `minkoccv3_full.py` | [Coming soon] |
-| MinkOccV3-mini | `minkoccv3_mini.py` | [Coming soon]|
-
----
-
-## 6. Acknowledgements
-
-This project would not be possible without leveraging multiple great open-source codebases. We extend our gratitude to the developers of:
-
-*   [open-mmlab](https://github.com/open-mmlab)
-*   [BEVDepth](https://github.com/Megvii-BaseDetection/BEVDepth)
-
----
-
-## 7. BibTeX
+## Citation
 
 ```bibtex
-@misc{sze2025minkoccrealtimelabelefficientsemantic,
-      title={MinkOcc: Towards real-time label-efficient semantic occupancy prediction}, 
-      author={Samuel Sze and Daniele De Martini and Lars Kunze},
-      year={2025},
-      eprint={2504.02270},
-      archivePrefix={arXiv},
-      primaryClass={cs.CV},
-      url={https://arxiv.org/abs/2504.02270}, 
+@misc{sze2025minkocc,
+  title={MinkOcc: Towards real-time label-efficient semantic occupancy prediction},
+  author={Samuel Sze and Daniele De Martini and Lars Kunze},
+  year={2025},
+  eprint={2504.02270},
+  archivePrefix={arXiv},
+  primaryClass={cs.CV},
+  url={https://arxiv.org/abs/2504.02270},
 }
 ```
 
-If this work is helpful for your research, please also consider citing the original mmmdet, BEVDet as well.
-
-```bibtex
-@article{huang2023dal,
-  title={Detecting As Labeling: Rethinking LiDAR-camera Fusion in 3D Object Detection},
-  author={Huang, Junjie and Ye, Yun and Liang, Zhujin and Shan, Yi and Du, Dalong},
-  journal={arXiv preprint arXiv:2311.07152},
-  year={2023}
-}
-
-@article{huang2021bevdet,
-  title={BEVDet: High-performance Multi-camera 3D Object Detection in Bird-Eye-View},
-  author={Huang, Junjie and Huang, Guan and Zhu, Zheng and Yun, Ye and Du, Dalong},
-  journal={arXiv preprint arXiv:2112.11790},
-  year={2021}
-}
-
-@misc{mmdet3d2020,
-    title={{MMDetection3D: OpenMMLab} next-generation platform for general {3D} object detection},
-    author={MMDetection3D Contributors},
-    howpublished = {\url{https://github.com/open-mmlab/mmdetection3d}},
-    year={2020}
-}
-```
+The first release was built on mmdetection3d and BEVDet/DAL; the RayIoU
+metric follows SparseOcc. That code is in the git history.

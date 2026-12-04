@@ -1,0 +1,49 @@
+# Zero-label training: no human 3D (or 2D) labels at all.
+#
+# Supervision, all derived from sensors + a frozen 2D segmenter:
+#   * geometry: LiDAR-accumulation targets (occupied / free / unknown), moving
+#     objects found from the 2D pseudo-labels instead of 3D boxes;
+#   * classes: 2D pseudo-labels voted into the occupied voxels over all views
+#     of the scene (minkocc/label_lifting.py), plus the 2D rendering loss;
+#   * depth: the depth head against LiDAR projected into the cameras.
+#
+# 1. pseudo3d (epochs 0-11): BCE on LiDAR targets, 3D CE on voted classes,
+#    2D rendering loss, depth.
+# 2. self_training (epochs 12-29): as above, plus an EMA teacher whose
+#    confident predictions label the voxels the votes leave open.
+#
+# Needs (docs/data.md, "Zero-label targets"):
+#   python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --dynamic semantic --semantics --device cuda
+#   python scripts/compute_class_counts.py configs/minkocc_zero.yaml
+# Occ3D labels are used only by evaluation.
+_base_: base.yaml
+
+data:
+  labelled_ratio: 0.0               # no split file: nothing is labelled
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero
+
+loss:
+  class_weights:
+    counts_file: data/nuscenes/minkocc/class_counts_zero.json
+
+train:
+  work_dir: work_dirs/minkocc_zero
+  teacher:
+    momentum: 0.999
+    threshold: 0.7
+  phases:
+    - name: pseudo3d
+      until_epoch: 12
+      sampler: all
+      occ3d: false
+      lidar: true
+      lidar_semantics: true
+      render: true
+    - name: self_training
+      until_epoch: 30
+      sampler: all
+      occ3d: false
+      lidar: true
+      lidar_semantics: true
+      render: true
+      teacher: true
