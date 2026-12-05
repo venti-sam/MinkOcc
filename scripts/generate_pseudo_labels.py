@@ -66,7 +66,8 @@ class GroundedSAM:
         text = ". ".join(phrases) + "."
         inputs = self.dino_proc(images=image, text=text, return_tensors="pt").to(self.device)
         res = self._post_process(self.dino(**inputs), inputs, image.size[::-1])
-        names = res.get("text_labels", res["labels"])
+        # transformers >= 4.51 returns the phrases as "text_labels" ("labels" becomes ids).
+        names = res["text_labels"] if "text_labels" in res else res["labels"]
         labels = torch.tensor([phrase_to_label(str(n)) for n in names], dtype=torch.int64)
         return res["boxes"].float().cpu(), res["scores"].float().cpu(), labels
 
