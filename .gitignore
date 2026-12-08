@@ -105,8 +105,8 @@ venv.bak/
 # mypy
 .mypy_cache/
 
-# cython generated cpp
-data
+# datasets live in /data (often a symlink); anchored, so minkocc/data/ is tracked
+/data
 .vscode
 .idea
 
