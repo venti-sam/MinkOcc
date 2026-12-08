@@ -15,6 +15,7 @@ stored `lidar2cam` transposed and read its translation from the wrong place
 | grid | ego after the BEV flip of this sample | what the model sees |
 | cam | OpenCV: x right, y down, z forward | |
 | img | pixels, pixel centres at integer coordinates | |
+| global | nuScenes map frame, z up | where the neural map lives; kilometres from the origin, so float64 |
 
 Info files store `lidar2ego`, `ego2global`, and for each camera `cam2ego` and
 `lidar_from_cam`. `lidar_from_cam` is motion-compensated: camera, then ego at
@@ -25,6 +26,8 @@ cam_from_ego  = inv(lidar_from_cam) @ inv(lidar2ego)
 ego_from_grid = inv(grid_from_ego)                      # BEV flip (its own inverse)
 cam_from_grid = cam_from_ego @ ego_from_grid
 img_from_grid = A4 @ K4 @ cam_from_grid                 # A4: image augmentation, K4: intrinsics
+global_from_grid = ego2global @ ego_from_grid           # float64; with the scene name and the
+                                                        # timestamp (seconds), for fusing over time
 ```
 
 ## Occupancy grid
@@ -67,6 +70,20 @@ and the original intrinsics scaled to the label resolution
 
 Occupancy state grids used by the BCE: 0 free, 1 occupied, 255 unknown.
 Occ3D voxels outside `mask_camera` are unknown, not free (gap #10).
+
+## Neural map
+
+The map (`minkocc/neural_map.py`) is an array aligned with the global axes,
+at the grid's voxel size. Cell `(i, j, k)` covers
+`offset + (origin + [i, j, k] + [0, 1)) * voxel_size`. `origin` is an integer
+cell index that follows the vehicle, so stored cells are moved but never
+resampled. `offset` puts the cells on the voxels of the scene's first frame,
+so voxel centres fall in the middle of cells: the Occ3D voxel centres sit at
+multiples of 0.4 m in height, which would otherwise be cell boundaries.
+
+Frames are resampled to and from the map by nearest cell (the cell holding
+the voxel's centre). A stored label is 0-16, 17 (free) or 255 (unknown: the
+map holds nothing there), with a variance in (0, `init_var`].
 
 Depth targets (`depth_target`, train only): (V, ceil(H/s), ceil(W/s)) per
 sample, with `s` the depth head's FPN stride (8). Each cell holds the

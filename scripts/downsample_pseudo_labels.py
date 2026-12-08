@@ -1,6 +1,6 @@
 """Convert existing full-resolution 2D labels into the compact training cache (gap #17).
 
-    python scripts/downsample_pseudo_labels.py configs/minkocc_semi10.yaml \
+    python scripts/downsample_pseudo_labels.py configs/labelled/semi10.yaml \
         --src-template "{root}/samples/{cam}_SAM/2d/{stem}.npz" --src-label-space legacy_gsam18
 
 Reads each camera image's label file (keys ``label``/``label_map`` and

@@ -1,8 +1,8 @@
 """The guideline's two alignment checks on real data (gaps #1-#5).
 
-    python scripts/sanity_check.py configs/minkocc_semi10.yaml --num-frames 8 --out-dir work_dirs/sanity
-    python scripts/sanity_check.py configs/minkocc_semi10.yaml --augment   # through the augmentation path
-    python scripts/sanity_check.py configs/minkocc_zero.yaml               # no Occ3D: against the voted LiDAR targets
+    python scripts/sanity_check.py configs/minkocc_zero.yaml --num-frames 8 --out-dir work_dirs/sanity
+    python scripts/sanity_check.py configs/minkocc_zero.yaml --augment     # through the augmentation path
+    python scripts/sanity_check.py configs/labelled/semi10.yaml            # against Occ3D instead of the voted LiDAR targets
 
 Through the same dataset code that feeds training, against a 3D reference:
 Occ3D on labelled frames, or (``--reference lidar``, the default when the

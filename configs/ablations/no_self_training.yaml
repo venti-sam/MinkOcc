@@ -1,0 +1,14 @@
+# Ablation: no EMA teacher. Only the voted classes, the LiDAR geometry, the
+# rendering loss and depth, for all 30 epochs.
+_base_: ../minkocc_zero.yaml
+
+train:
+  work_dir: work_dirs/ablations/no_self_training
+  phases:
+    - name: pseudo3d
+      until_epoch: 30
+      sampler: all
+      occ3d: false
+      lidar: true
+      lidar_semantics: true
+      render: true

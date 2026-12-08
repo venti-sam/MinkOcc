@@ -1,11 +1,11 @@
 """Build LiDAR-accumulation targets (gaps #6, #12, #13; zero-label training).
 
-    # Semi-supervised: geometry only, moving objects compensated with 3D boxes
-    python scripts/build_lidar_targets.py configs/minkocc_semi10.yaml --device cuda
-
-    # Zero-label: no human labels at all. Moving objects found from the 2D
-    # pseudo-labels, and per-voxel classes voted from them over all views.
+    # Zero-label (the main line): no human labels at all. Moving objects found
+    # from the 2D pseudo-labels, and per-voxel classes voted from them over all views.
     python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --dynamic semantic --semantics --device cuda
+
+    # Semi-supervised reference: geometry only, moving objects compensated with 3D boxes
+    python scripts/build_lidar_targets.py configs/labelled/semi10.yaml --device cuda
 
     # in parallel: --shard 0 --num-shards 8 (one process per GPU / core)
 
@@ -19,9 +19,11 @@ minkocc/label_lifting.py). Voting needs the 2D pseudo-labels of
 
 ``--dynamic boxes`` uses the nuScenes 3D boxes (human labels) for moving
 objects; ``--dynamic semantic`` uses none: points whose own-frame 2D label is
-a movable class stay in their own frame, and voxels occupied only by other
-frames' points but crossed by ``--ghost-passes`` rays near the target frame
-become unknown.
+a movable class stay in their own frame, unless other keyframes re-observe
+them and never see through them (parked objects, accumulated like static
+scene). The space behind a moving object stays unknown (``--mover-shadow``),
+and voxels occupied only by other frames' points but crossed by
+``--ghost-passes`` rays near the target frame become unknown.
 """
 
 from __future__ import annotations
@@ -72,6 +74,20 @@ def main() -> None:
         help="rays near t that clear voxels only other frames occupy (default: 3 with "
         "--dynamic semantic, else off)",
     )
+    parser.add_argument(
+        "--mover-shadow",
+        type=float,
+        default=None,
+        help="metres behind a movable return of the target frame kept unknown unless that "
+        "frame sees through them (default: 6 with --dynamic semantic, else off)",
+    )
+    parser.add_argument(
+        "--parked-min-support",
+        type=int,
+        default=VoteConfig.parked_min_support,
+        help="other keyframes that must re-observe a movable point for it to count as "
+        "parked and be accumulated like static scene (0: never)",
+    )
     parser.add_argument("--vote-window", type=int, default=VoteConfig.window)
     parser.add_argument("--vote-max-depth", type=float, default=VoteConfig.max_depth)
     parser.add_argument("--min-votes", type=float, default=VoteConfig.min_votes)
@@ -87,17 +103,24 @@ def main() -> None:
         if args.ghost_passes is not None
         else (3 if args.dynamic == "semantic" else 0)
     )
+    shadow = (
+        args.mover_shadow
+        if args.mover_shadow is not None
+        else (6.0 if args.dynamic == "semantic" else 0.0)
+    )
     acc = AccumulationConfig(
         occupancy_window=args.occupancy_window,
         free_window=args.free_window,
         box_margin=args.box_margin,
         ghost_passes=ghost,
+        mover_shadow=shadow,
     )
     vote_cfg = VoteConfig(
         window=args.vote_window,
         max_depth=args.vote_max_depth,
         min_votes=args.min_votes,
         min_purity=args.min_purity,
+        parked_min_support=args.parked_min_support,
     )
     infos = load_infos(cfg.data.train_info)
     wanted = np.ones(len(infos), dtype=bool)
@@ -112,6 +135,7 @@ def main() -> None:
     names = sorted(scenes)[args.shard :: args.num_shards]
 
     stats, class_hist, labelled_share = [], np.zeros(len(OCC3D_CLASSES) - 1), []
+    movable_count = parked_count = 0
     for name in tqdm(names, desc=f"scenes (shard {args.shard}/{args.num_shards})"):
         idx = scenes[name]
         todo = [
@@ -142,6 +166,11 @@ def main() -> None:
                 votes = lift_scene(
                     frames, views, vote_cfg, args.dynamic == "semantic", origin, args.device
                 )
+                for f in frames:
+                    if f.movable is not None:
+                        parked = int(f.parked.sum()) if f.parked is not None else 0
+                        parked_count += parked
+                        movable_count += int(f.movable.sum()) + parked
         for k in todo:
             target = build_target(frames, k, grid, acc, args.device, votes, vote_cfg)
             out = _out_path(cfg, infos[idx[k]])
@@ -162,6 +191,11 @@ def main() -> None:
         occ, free = np.mean(stats, axis=0)
         print(
             f"{len(stats)} targets: {occ:.2%} occupied, {free:.2%} free, {1 - occ - free:.2%} unknown"
+        )
+    if movable_count:
+        print(
+            f"movable-class points: {movable_count}, of which parked (accumulated as static): "
+            f"{parked_count / movable_count:.1%}"
         )
     if labelled_share:
         print(f"occupied voxels with a voted class: {np.mean(labelled_share):.1%}")

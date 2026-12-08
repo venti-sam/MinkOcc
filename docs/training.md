@@ -1,5 +1,10 @@
 # Training settings
 
+MinkOcc-Zero's main configuration is `configs/minkocc_zero.yaml`: no human
+labels. The sections below describe each part; "Zero-label training" lists
+what supervises it, "Ablations" what to switch off to measure a part, and
+"Configs versus the paper" the label-using reference configs.
+
 ## Schedule
 
 Training is split into phases (`train.phases`). Each phase is active until
@@ -31,6 +36,10 @@ schedule (linear warm-up, then cosine) runs over all phases.
   It is logged apart (`ce3d_voted`) and weighted lower than Occ3D CE, since
   the votes are noisier. With a teacher, the teacher only labels the voxels
   the votes leave open.
+* **Confidence** (`loss.confidence_weight`, when `model.confidence`): BCE
+  between the confidence head and "the predicted class equals the target",
+  on voxels that have a class target. The class logits are detached, so it
+  only trains the confidence head. See "Neural map" below.
 * **Depth** (`loss.depth_weight`, every phase when `model.depth.enabled`):
   CE over depth bins between the depth head and the keyframe LiDAR projected
   into each camera (the nearest return per 8x8-pixel cell). See "Depth"
@@ -82,10 +91,84 @@ camera's sample is added a second time, weighted by `p_surface`, and both
 probabilities are features. The network can then ignore occluded views and
 use "a camera sees a surface here" as a geometry cue.
 
-Cost on an RTX 5080 (synthetic full-size inputs, batch 2): about +20% per
-training step (330-345 ms against 280 ms in fp32), +0.5 GiB and +7 ms per
-inference frame. `model.fusion.type: point` with `model.depth.enabled: false`
-restores the paper's architecture.
+Cost on an RTX 5080 (`scripts/benchmark.py`, batch 2, fp32): about 420-435 ms
+per training step against 315 ms with the per-point fusion, +2 GiB, and
++13 ms per inference frame. `model.fusion.type: point` with
+`model.depth.enabled: false` restores the paper's fusion
+(`configs/ablations/point_fusion.yaml`).
+
+## Attention among voxels
+
+A single LiDAR keyframe is sparse, which is why the decoder is generative:
+transposed sparse convolutions grow new voxels and a classifier per level
+prunes them. That has two limits. A sparse convolution only mixes a voxel
+with its 3 x 3 x 3 neighbours, so the hidden side of a car is decided from a
+few voxels. And voxels only grow next to existing ones, so a region no LiDAR
+return reached is never even proposed. `minkocc/models/voxel_transformer.py`
+adds attention at two decoder levels; the sparse convolutions stay, because
+they are what keeps the cost proportional to the occupied space at the fine
+levels (a dense transformer on 200 x 200 x 16 voxels is not affordable).
+
+| Where | What | Why |
+|:--|:--|:--|
+| `model.bottleneck` (stride 8) | Every cell of the grid at that stride becomes a token (25 x 25 x 2 = 1250), cells no voxel reached starting from a learned mask token. `layers` transformer layers of global self-attention and deformable camera cross-attention. The level's occupancy classifier then scores every cell. | Scene-wide context, and occupancy can be proposed anywhere, with the cameras confirming or rejecting each proposal before pruning. |
+| `model.window_attention` (stride 4) | Self-attention among the voxels of each 8 x 8 x 4 window, every second block shifted by half a window (as in Swin). | Longer range than a convolution at a level with too many voxels for global attention. |
+
+Every attention branch is a zero-initialised residual and empty cells start
+with an occupancy offset of `empty_logit` = -2, so an untrained model computes
+the same function as the sparse-convolutional network and attention is
+learned on top (tested: `test_voxel_transformer`). The one exception: the
+bottleneck drops the voxels the decoder grew outside the grid.
+
+On the benchmark scene the sparse-convolutional decoder can reach 73% of the
+occupied voxels even with perfect pruning; with the bottleneck it reaches
+all of them. The cost is about +60 ms and +1.2 GiB per batch-2 training step
+and a few ms per inference frame.
+
+## Confidence and the neural map
+
+The network is single-frame and has no memory. Following the neural map of
+AME-2 (arXiv 2601.08485, Sec. V), memory is a map outside the network, and
+the network only has to say how sure it is.
+
+* **Confidence head** (`model.confidence`): a logit per voxel for "the
+  predicted class is right". `1 - sigmoid` of it is the variance of that
+  voxel's observation.
+* **Neural map** (`minkocc/neural_map.py`, `eval.neural_map`): a
+  world-aligned array of (label, variance), 288 x 288 x 24 cells, that
+  follows the vehicle in whole cells. Each frame is fused into it by
+  probabilistic winner-take-all (AME-2 eqs. 6-8): with stored variance `P`
+  and observed variance `R`, `R_eff = max(R, tau_min * P)`; the observation
+  is ignored unless `R_eff < valid_ratio * P` or `R_eff < valid_abs_var`;
+  otherwise it replaces the stored cell with probability
+  `(1 / R_eff) / (1 / R_eff + 1 / P)`. Nothing is averaged, so classes do
+  not blur into their neighbours.
+
+What a frame observes:
+
+| Voxel | Observation | Variance |
+|:--|:--|:--|
+| kept by the network | its class (or free) | `1 - P(class is right)` |
+| crossed by a LiDAR ray of the frame, not called occupied, no return inside | free | `free_var` (0.2) |
+| anything else | nothing | |
+
+Differences from AME-2, all deliberate: a cell holding nothing always takes
+an observation (a 2 Hz keyframe sees a voxel far fewer times than a 50 Hz
+depth camera sees a cell); free space is observed explicitly; variance
+grows with time (`movable_growth`, `free_growth`), and movable classes and
+free space are forgotten when it reaches `init_var`, while static classes
+are kept; and the fused prediction of a frame is that frame's own prediction
+wherever it won, with the stored map only filling the rest, so the frame is
+not resampled through the map.
+
+The output has three states: a class, free, or unknown. Occ3D has no third
+state, so unknown is scored as free, and the share of unknown voxels is
+reported.
+
+Evaluation with the map processes each scene's frames in time order and
+starts afresh per scene (with several GPUs, whole scenes per process). The
+cost is 9 ms per frame. `eval.neural_map.stochastic=false` makes the lower
+variance always win.
 
 ## Depth
 
@@ -120,16 +203,42 @@ open-vocabulary detectors, and the geometry from the sensors.
 
 | Signal | Source | Loss |
 |:--|:--|:--|
-| occupied / free / unknown | LiDAR accumulation, moving objects from 2D labels, ghost voxels unknown | BCE |
+| occupied / free / unknown | LiDAR accumulation; moving objects from 2D labels, parked ones accumulated, space behind movers and ghost voxels unknown | BCE |
 | voxel classes | 2D pseudo-labels voted over all views of the scene | voted 3D CE |
 | image classes | 2D pseudo-labels | rendering |
 | depth | projected LiDAR | depth CE |
 | remaining voxels (phase 2) | EMA teacher | teacher 3D CE |
+| class confidence | whether the predicted class matched the target | confidence BCE |
 
 Class weights come from the voted targets. Occ3D is read only by evaluation.
 The limit is the 2D segmenter: a class it cannot find in images (for example
 `others`, or `other_flat`) gets no votes and no rendering signal. Check the
 class histogram that `build_lidar_targets.py` prints.
+
+Static and moving things are treated differently on purpose. Static
+structure is densified over the whole scene, so the target shows surfaces a
+single keyframe misses. A moving object only has the points of its own
+keyframe, which see one side of it: its far side is not in the target, and
+the voxels behind its returns are unknown (`--mover-shadow`), so the loss
+never says they are free. Completing a moving object is therefore left to
+the network's prior from parked objects, which the target builder recognises
+(re-observed by other keyframes and never seen through) and accumulates like
+static structure.
+
+## Ablations
+
+Each row changes one thing from `minkocc_zero.yaml`:
+
+| Question | Run |
+|:--|:--|
+| Does attention among voxels help? | `configs/ablations/sparse_conv.yaml` |
+| Does the deformable fusion and depth head beat per-point fusion? | `configs/ablations/point_fusion.yaml` |
+| Do more input sweeps help, or smear movers? | `configs/ablations/sweeps5.yaml` |
+| Does self-training help? | `configs/ablations/no_self_training.yaml` |
+| Does fusing over time help? | no training: `minkocc-eval` prints single-frame and fused scores |
+| Stochastic or deterministic fusion? | `minkocc-eval ... eval.neural_map.stochastic=false` |
+| Do mover shadows and parked objects help? | rebuild the targets with `--mover-shadow 0 --parked-min-support 0` into another `data.lidar_target_dir` |
+| How far is zero-label from labels? | `configs/labelled/semi10.yaml`, `configs/labelled/full.yaml` |
 
 ## Configs versus the paper
 
@@ -144,7 +253,7 @@ The paper specifies these settings:
 * Results: semi-supervised 10% mIoU 33.43 / RayIoU 24.60; fully supervised
   44.85 / 40.90.
 
-`minkocc_semi10_paper.yaml` follows the paper where it is specified. It
+`labelled/semi10_paper.yaml` follows the paper where it is specified. It
 fills in what is missing:
 
 | Not in the paper | Choice |
@@ -156,7 +265,7 @@ fills in what is missing:
 | render resolution | 1/4 (225x400), 4096 rays per camera and step |
 | class-weight counts | mean voxels per frame, beta 0.999 (see above) |
 
-`minkocc_semi10.yaml` is the recommended baseline (guideline: fix gaps 1-5,
+`labelled/semi10.yaml` is the semi-supervised reference (guideline: fix gaps 1-5,
 then build 6, 7, 9 and 10, and re-run the 10% baseline before any
 architecture change). It differs from the paper protocol:
 
@@ -166,18 +275,20 @@ architecture change). It differs from the paper protocol:
 * Unlabelled frames get LiDAR-accumulation BCE and the rendering loss
   (gaps #6, #15).
 
-`minkocc_semi10_teacher.yaml` adds mean-teacher pseudo-labels (gap #13):
+`labelled/semi10_teacher.yaml` adds mean-teacher pseudo-labels (gap #13):
 momentum 0.999, threshold 0.7, non-free classes only.
 
-`minkocc_semi10.yaml` and the configs built on it use the deformable fusion
-and the depth head (the base defaults). `minkocc_semi10_paper.yaml` keeps the
-paper's per-point fusion without depth. To separate the effect of the
-training fixes from the effect of the new architecture, run the recommended
-protocol with the paper's architecture too:
+`labelled/semi10.yaml` and the configs built on it use the full model (the
+base defaults). `labelled/semi10_paper.yaml` keeps the paper's architecture:
+per-point fusion, no depth head, no attention among voxels, no confidence
+head. To separate the effect of the training fixes from the effect of the
+new architecture, run the reference protocol with the paper's architecture
+too:
 
 ```bash
-minkocc-train configs/minkocc_semi10.yaml model.fusion.type=point model.depth.enabled=false \
-    train.work_dir=work_dirs/minkocc_semi10_pointfusion
+minkocc-train configs/labelled/semi10.yaml model.fusion.type=point model.depth.enabled=false \
+    model.bottleneck.type=none model.window_attention.strides=[] model.confidence=false \
+    train.work_dir=work_dirs/minkocc_semi10_paper_arch
 ```
 
 The original release used AdamW with weight decay 1e-2, 50 epochs, warm-up
@@ -193,11 +304,29 @@ ratio 0.9 and no split file. The new configs follow the paper instead.
   ported to PyTorch. `eval.rayiou_legacy_gt_camera_mask=true` reproduces the
   first release's variant, which masks ground truth only, for comparison with
   its numbers.
+* **Fused scores** (`eval.neural_map.enabled`): the same two metrics on the
+  same frames, for the predictions fused over each scene by the neural map,
+  printed after the single-frame table with the difference. The first frames
+  of a scene have little to fuse, so the gain is an average over the scene.
 
 ## What has not been verified
 
-* No training run on real nuScenes data. Every number in the paper still
-  needs to be reproduced with this code.
+* No training run on real nuScenes data. There is no accuracy number for
+  this code, zero-label or otherwise, and the paper's numbers have not been
+  reproduced with it.
+* Whether the transformer bottleneck and window attention train better than
+  the sparse-convolutional decoder. The tests show that they start as the
+  identity, that attention reaches where it should and that gradients flow;
+  the benchmark shows the cost and that the decoder can now reach every
+  voxel. Neither shows accuracy.
+* Whether the neural map improves the scores on real scenes, and whether the
+  confidence head is calibrated enough to serve as a variance. Its constants
+  are AME-2's or guesses (`free_var`, the growth rates), all untuned. The
+  tests cover the fusion rule, world alignment under rotation, scrolling,
+  forgetting and the scene-ordered evaluation on synthetic frames.
+* Mover shadows and the parked-object test on real scans (`--mover-shadow`,
+  `--parked-min-support`): tested on synthetic scenes only. The share of
+  parked points that the builder prints is the first thing to check.
 * Real-data alignment: run `scripts/sanity_check.py`. The same checks pass on
   synthetic data in the tests.
 * Whether the deformable fusion and depth head beat the per-point fusion on

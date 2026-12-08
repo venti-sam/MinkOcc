@@ -1,11 +1,18 @@
-# Zero-label training: no human 3D (or 2D) labels at all.
+# MinkOcc-Zero: the main configuration. No human 3D (or 2D) labels at all.
 #
 # Supervision, all derived from sensors + a frozen 2D segmenter:
-#   * geometry: LiDAR-accumulation targets (occupied / free / unknown), moving
-#     objects found from the 2D pseudo-labels instead of 3D boxes;
+#   * geometry: LiDAR-accumulation targets (occupied / free / unknown). Moving
+#     objects are found from the 2D pseudo-labels instead of 3D boxes; parked
+#     ones are accumulated like the static scene, and the space behind a
+#     moving one stays unknown;
 #   * classes: 2D pseudo-labels voted into the occupied voxels over all views
 #     of the scene (minkocc/label_lifting.py), plus the 2D rendering loss;
-#   * depth: the depth head against LiDAR projected into the cameras.
+#   * depth: the depth head against LiDAR projected into the cameras;
+#   * confidence: whether the predicted class matched the target.
+#
+# Model (base.yaml): sparse-convolutional encoder and generative decoder with
+# a dense transformer bottleneck at stride 8, window attention at stride 4,
+# deformable camera attention and a confidence head.
 #
 # 1. pseudo3d (epochs 0-11): BCE on LiDAR targets, 3D CE on voted classes,
 #    2D rendering loss, depth.
@@ -13,9 +20,11 @@
 #    confident predictions label the voxels the votes leave open.
 #
 # Needs (docs/data.md, "Zero-label targets"):
+#   python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --device cuda
 #   python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --dynamic semantic --semantics --device cuda
 #   python scripts/compute_class_counts.py configs/minkocc_zero.yaml
-# Occ3D labels are used only by evaluation.
+# Occ3D labels are used only by evaluation, which also scores the predictions
+# fused over each scene by the neural map (eval.neural_map).
 _base_: base.yaml
 
 data:
@@ -47,3 +56,7 @@ train:
       lidar_semantics: true
       render: true
       teacher: true
+
+eval:
+  neural_map:
+    enabled: true

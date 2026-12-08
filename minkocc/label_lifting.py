@@ -7,7 +7,10 @@ every camera of every keyframe that sees a point:
 1. **Own-frame votes.** Each keyframe's points are projected into that
    keyframe's cameras. With semantic dynamics, points whose vote is a movable
    class (car, pedestrian, ...) are *movable*: they are used only in their own
-   frame, so moving objects need no 3D boxes and leave no trails.
+   frame, so moving objects need no 3D boxes and leave no trails. Movable
+   points that no other keyframe sees through and several re-observe are
+   *parked* (:func:`parked_points`) and go back to the static set, so parked
+   vehicles are accumulated from every side.
 2. **Scene votes.** Static points of all keyframes (in a common scene frame)
    are projected into every camera of every keyframe (or those within
    ``window`` keyframes of the point's own frame). A point votes from a
@@ -80,6 +83,13 @@ class VoteConfig:
     # movable point are movable too, so unseen parts of a moving object are
     # not accumulated as static scene. 0 disables.
     movable_radius: float = 0.6
+    # Parked objects: a movable-class point that no other keyframe's scan sees
+    # through, and that at least this many other keyframes re-observe, lies on
+    # an object that never moves. It is accumulated like static scene, so
+    # parked vehicles are seen from every side. 0 keeps every movable point in
+    # its own frame.
+    parked_min_support: int = 3
+    parked_tol: float = 0.5  # metres (+ range_tol_ratio * range) around the point's range
 
 
 @dataclass
@@ -285,6 +295,59 @@ def spread_movable(
     return out
 
 
+def parked_points(
+    points: Sequence[torch.Tensor],
+    movable: Sequence[np.ndarray],
+    range_images: Sequence[RangeImage],
+    cfg: VoteConfig,
+) -> list[np.ndarray]:
+    """Per keyframe, (N_f,) bool: its movable points that lie on a parked object.
+
+    Every movable point is compared with every *other* keyframe's scan, in the
+    direction of the point from that scan's sensor:
+
+    * a return near the point's range *supports* it: the surface is still there;
+    * nearest returns clearly behind it mean the beam went *through* the place
+      (the object has moved on, or had not arrived yet);
+    * a return clearly in front says nothing (the place is occluded).
+
+    A point is parked if it is never seen through and is supported by at least
+    ``cfg.parked_min_support`` other keyframes. An object that stops and later
+    drives off is seen through afterwards, so it stays dynamic in every frame.
+    """
+    device = points[0].device if len(points) else "cpu"
+    masks = [torch.as_tensor(m, dtype=torch.bool, device=device) for m in movable]
+    pts = torch.cat([p[m] for p, m in zip(points, masks)]) if masks else torch.zeros(0, 3)
+    out = [np.zeros(len(m), dtype=bool) for m in masks]
+    if cfg.parked_min_support <= 0 or len(pts) == 0:
+        return out
+    source = torch.cat([torch.full((int(m.sum()),), k, device=device) for k, m in enumerate(masks)])
+    support = torch.zeros(len(pts), dtype=torch.long, device=device)
+    through = torch.zeros(len(pts), dtype=torch.bool, device=device)
+    for k, ri in enumerate(range_images):
+        n_el, _ = ri.ranges.shape
+        r, ei, ai, _ = _bins(pts, ri.origin, cfg)
+        ok = (ei >= 0) & (ei < n_el) & (source != k)
+        e, a, rr = ei[ok], ai[ok], r[ok]
+        tol = cfg.parked_tol + cfg.range_tol_ratio * rr
+        own = ri.ranges[e, a]
+        near = (own - rr).abs() <= tol
+        # Seen through only if the bins above and below agree (the scan is
+        # sparse in elevation, and an object's edge is not a hole).
+        reach = torch.stack([ri.ranges[(e + j).clamp(0, n_el - 1), a] for j in (-1, 0, 1)])
+        beyond = torch.isfinite(own) & (reach.amin(dim=0) > rr + tol)
+        idx = torch.nonzero(ok)[:, 0]
+        support[idx] += near.long()
+        through[idx] |= beyond & ~near
+    parked = (~through & (support >= cfg.parked_min_support)).cpu().numpy()
+    start = 0
+    for o, m in zip(out, masks):
+        n = int(m.sum())
+        o[m.cpu().numpy()] = parked[start : start + n]
+        start += n
+    return out
+
+
 def voxel_semantics(
     points: np.ndarray,
     votes: np.ndarray,
@@ -345,20 +408,30 @@ def lift_scene(
 
     pts = [to_scene(f.points) for f in frames]
     own = [own_frame_votes(p, v, cfg) for p, v in zip(pts, views)]
+    ranges = None
+    if cfg.range_test or (semantic_dynamics and cfg.parked_min_support > 0):
+        ranges = [make_range_image(p, f.sensor_origin - origin, cfg) for p, f in zip(pts, frames)]
     if semantic_dynamics:
         for f, h in zip(frames, own):
             voted = (h.sum(dim=1) > 0).cpu().numpy()
             f.movable = spread_movable(f.points, movable_points(h), voted, cfg.movable_radius)
+        if cfg.parked_min_support > 0:
+            parked = parked_points(pts, [f.movable for f in frames], ranges, cfg)
+            for f, p in zip(frames, parked):
+                f.parked = p
+                f.movable = f.movable & ~p
     dynamic = [torch.as_tensor(f.dynamic_mask(), device=device) for f in frames]
     static_pts = torch.cat([p[~d] for p, d in zip(pts, dynamic)])
     source = torch.cat(
         [torch.full((int((~d).sum()),), k, device=device) for k, d in enumerate(dynamic)]
     )
-    ranges = None
-    if cfg.range_test:
-        ranges = [make_range_image(p, f.sensor_origin - origin, cfg) for p, f in zip(pts, frames)]
     scene = scene_votes(
-        static_pts, source, views, [p[d] for p, d in zip(pts, dynamic)], cfg, ranges
+        static_pts,
+        source,
+        views,
+        [p[d] for p, d in zip(pts, dynamic)],
+        cfg,
+        ranges if cfg.range_test else None,
     )
     out, start = [], 0
     for h, d in zip(own, dynamic):

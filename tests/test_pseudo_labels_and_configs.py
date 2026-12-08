@@ -46,14 +46,40 @@ def test_downsample_masks_majority():
     assert out[0].tolist() == [[True, False], [False, False]]
 
 
-@pytest.mark.parametrize("path", sorted(glob.glob(os.path.join(CONFIG_DIR, "*.yaml"))))
+CONFIGS = sorted(glob.glob(os.path.join(CONFIG_DIR, "**", "*.yaml"), recursive=True))
+
+
+@pytest.mark.parametrize("path", CONFIGS, ids=[os.path.relpath(p, CONFIG_DIR) for p in CONFIGS])
 def test_shipped_configs_load(path):
     cfg = load_config(path)
     assert cfg.train.phases[-1].until_epoch >= cfg.train.epochs
 
 
+def test_config_layout():
+    """One main config, without labels; label-using and ablation configs apart."""
+    names = {os.path.relpath(p, CONFIG_DIR) for p in CONFIGS}
+    assert {"base.yaml", "minkocc_zero.yaml", "minkocc_zero_mini.yaml"} == {
+        n for n in names if os.sep not in n
+    }
+    main = load_config(os.path.join(CONFIG_DIR, "minkocc_zero.yaml"))
+    assert main.data.labelled_ratio == 0.0 and not any(p.occ3d for p in main.train.phases)
+    assert main.model.bottleneck.type == "transformer" and main.model.window_attention.strides
+    assert main.model.fusion.type == "deformable" and main.model.confidence
+    assert main.eval.neural_map.enabled
+    for name in names:
+        cfg = load_config(os.path.join(CONFIG_DIR, name))
+        if name.startswith("labelled"):
+            assert cfg.data.labelled_ratio > 0 and not cfg.eval.neural_map.enabled
+        elif name.startswith("ablations"):  # the main config with one thing changed
+            assert cfg.data.labelled_ratio == 0.0 and cfg.train.work_dir != main.train.work_dir
+            assert cfg.data.lidar_target_dir == main.data.lidar_target_dir
+    ablation = load_config(os.path.join(CONFIG_DIR, "ablations", "sparse_conv.yaml"))
+    assert ablation.model.bottleneck.type == "none" and not ablation.model.window_attention.strides
+    assert load_config(os.path.join(CONFIG_DIR, "ablations", "sweeps5.yaml")).data.num_sweeps == 5
+
+
 def test_paper_config_matches_paper_settings():
-    cfg = load_config(os.path.join(CONFIG_DIR, "minkocc_semi10_paper.yaml"))
+    cfg = load_config(os.path.join(CONFIG_DIR, "labelled", "semi10_paper.yaml"))
     sup, weak = cfg.train.phases
     assert cfg.train.optimizer == "adam" and cfg.train.lr == 1e-4 and cfg.train.epochs == 30
     assert cfg.data.batch_size == 2 and cfg.data.labelled_ratio == 0.1
@@ -63,11 +89,13 @@ def test_paper_config_matches_paper_settings():
         cfg.loss.ce_weight == 0.5 and cfg.loss.render_weight == 0.5 and cfg.loss.bce_weight == 1.0
     )
     assert cfg.model.backbone.se_reduction > 0
+    assert cfg.model.fusion.type == "point" and not cfg.model.depth.enabled
+    assert cfg.model.bottleneck.type == "none" and not cfg.model.window_attention.strides
 
 
 def test_config_overrides_and_errors():
     cfg = load_config(
-        os.path.join(CONFIG_DIR, "minkocc_semi10.yaml"), ["train.lr=2e-4", "data.batch_size=4"]
+        os.path.join(CONFIG_DIR, "minkocc_zero.yaml"), ["train.lr=2e-4", "data.batch_size=4"]
     )
     assert cfg.train.lr == 2e-4 and cfg.data.batch_size == 4
     with pytest.raises(KeyError):

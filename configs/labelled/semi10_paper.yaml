@@ -8,14 +8,20 @@
 # is drawn (random scenes, seed 0), sweeps for accumulation, render resolution.
 #
 # The paper's architecture: image features sampled at each LiDAR point
-# (fusion.type: point) and no depth head.
-_base_: base.yaml
+# (fusion.type: point), no depth head, a purely sparse-convolutional decoder
+# and no confidence head.
+_base_: ../base.yaml
 
 model:
   fusion:
     type: point
   depth:
     enabled: false
+  bottleneck:
+    type: none
+  window_attention:
+    strides: []
+  confidence: false
 
 data:
   labelled_ratio: 0.1

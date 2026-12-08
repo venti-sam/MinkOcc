@@ -1,0 +1,14 @@
+# Ablation: no attention among voxels. The decoder is the generative sparse
+# U-Net alone, which can only grow voxels next to ones it already has.
+# An untrained minkocc_zero model computes the same function as this one
+# (zero-initialised attention), so the difference is what attention learns.
+_base_: ../minkocc_zero.yaml
+
+model:
+  bottleneck:
+    type: none
+  window_attention:
+    strides: []
+
+train:
+  work_dir: work_dirs/ablations/sparse_conv

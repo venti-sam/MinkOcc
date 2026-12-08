@@ -1,7 +1,7 @@
 """Count classes for the class weights (gap #14).
 
-    python scripts/compute_class_counts.py configs/minkocc_semi10.yaml
     python scripts/compute_class_counts.py configs/minkocc_zero.yaml
+    python scripts/compute_class_counts.py configs/labelled/semi10.yaml
 
 Writes ``loss.class_weights.counts_file``: mean voxels per frame and class.
 With labelled frames, Occ3D labels inside the camera mask over the labelled

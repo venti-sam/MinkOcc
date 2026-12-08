@@ -11,6 +11,14 @@ Camera-LiDAR fusion (``model.fusion.type``):
   occlusion-aware.
 * ``"point"``: the paper's fusion, image features sampled at each LiDAR point
   inside the voxel encoder.
+
+Attention among voxels (:mod:`minkocc.models.voxel_transformer`):
+``model.bottleneck`` makes one coarse decoder level dense and runs global
+self-attention over it (it then carries that level's camera attention too),
+and ``model.window_attention`` adds windowed self-attention to finer levels.
+
+With ``model.confidence`` a second head predicts, per voxel, the probability
+that its class is right. :mod:`minkocc.neural_map` fuses frames with it.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ from .fusion import (
 from .image_encoder import ImageEncoder
 from .sparse_unet import DecoderLevel, GenerativeDecoder, SparseResNetEncoder
 from .voxel_encoder import VoxelEncoder
+from .voxel_transformer import DenseBottleneck, WindowAttention
 
 
 @dataclass
@@ -46,6 +55,7 @@ class OccOutput:
     levels: list[DecoderLevel]  # occupancy logits at every decoder level (for BCE)
     batch_size: int
     depth_logits: torch.Tensor | None = None  # (B * V, D, H_d, W_d) depth-bin logits
+    conf_logits: torch.Tensor | None = None  # (N,) logit of "this voxel's class is right"
 
 
 class MinkOcc(nn.Module):
@@ -80,12 +90,35 @@ class MinkOcc(nn.Module):
         )
         self.encoder = SparseResNetEncoder(vox_ch, mcfg.backbone)
         enc_ch = self.encoder.out_channels  # decoder level with stride s has enc_ch[log2(s) - 1]
+
+        def channels(stride: int) -> int:
+            return enc_ch[int(math.log2(stride)) - 1]
+
+        bottleneck = None
+        bcfg = mcfg.bottleneck
+        if bcfg.type == "transformer":
+            # The bottleneck's layers carry the camera attention of its level.
+            with_cameras = deformable and bcfg.stride in mcfg.fusion.decoder_strides
+            bottleneck = DenseBottleneck(
+                channels(bcfg.stride),
+                img_ch,
+                self.grid,
+                bcfg,
+                mcfg.fusion if with_cameras else None,
+                depth_aware,
+            )
         fusers = {}
         if deformable:
             for s in mcfg.fusion.decoder_strides:
-                ch = enc_ch[int(math.log2(s)) - 1]
-                fusers[s] = CameraFusionLayer(ch, img_ch, self.grid, mcfg.fusion, depth_aware)
-        self.decoder = GenerativeDecoder(enc_ch, mcfg.decoder, fusers)
+                if bottleneck is None or s != bcfg.stride:
+                    fusers[s] = CameraFusionLayer(
+                        channels(s), img_ch, self.grid, mcfg.fusion, depth_aware
+                    )
+        windows = {
+            s: WindowAttention(channels(s), self.grid, mcfg.window_attention)
+            for s in mcfg.window_attention.strides
+        }
+        self.decoder = GenerativeDecoder(enc_ch, mcfg.decoder, fusers, bottleneck, windows)
         self.final_fusion = None
         head_in = mcfg.decoder.out_channels
         if deformable and mcfg.fusion.final:
@@ -98,6 +131,13 @@ class MinkOcc(nn.Module):
             SparseSoftplus(),
             SparseLinear(mcfg.decoder.head_hidden, self.num_classes),
         )
+        self.conf_head = None
+        if mcfg.confidence:
+            self.conf_head = nn.Sequential(
+                SparseLinear(head_in, mcfg.decoder.head_hidden),
+                SparseSoftplus(),
+                SparseLinear(mcfg.decoder.head_hidden, 1),
+            )
 
     def forward(self, batch: dict, occupied_target: torch.Tensor | None = None) -> OccOutput:
         """Args:
@@ -139,8 +179,9 @@ class MinkOcc(nn.Module):
                 torch.cat([final.feats, image_context.to(final.feats.dtype)], 1)
             )
         logits = self.head(final).feats
+        conf = self.conf_head(final).feats[:, 0] if self.conf_head is not None else None
         return OccOutput(
-            final.coords, logits, dec.final_occ_logits, dec.levels, len(points), depth_logits
+            final.coords, logits, dec.final_occ_logits, dec.levels, len(points), depth_logits, conf
         )
 
     @torch.no_grad()

@@ -1,4 +1,4 @@
-# Shared settings: Occ3D-nuScenes grid, nuScenes cameras, MinkOcc model.
+# Shared settings: Occ3D-nuScenes grid, nuScenes cameras, the MinkOcc-Zero model.
 # Experiment configs set `_base_: base.yaml` and override what differs.
 # Every key is a field of minkocc/config.py; unknown keys are errors.
 
@@ -18,7 +18,7 @@ data:
   sup2d_downsample: 4               # 900x1600 images -> 225x400 label maps
   image_size: [384, 704]
   original_image_size: [900, 1600]
-  num_sweeps: 1                     # gap #16: set >1 for multi-sweep input (adds a time-lag channel)
+  num_sweeps: 1                     # >1: extra LiDAR sweeps as input, with a time-lag channel (ablations/sweeps5.yaml)
   ignore_unobserved: true           # gap #10: voxels outside Occ3D's camera mask are unknown, not free
   batch_size: 2                     # per GPU (paper: 2)
   num_workers: 4
@@ -66,6 +66,20 @@ model:
     out_channels: 18
     upsample_kernels: [4, 4, 2]
     head_hidden: 36
+  bottleneck:
+    type: transformer               # every cell of one decoder level is a token; "none" = sparse convolutions only
+    stride: 8                       # 25 x 25 x 2 = 1250 tokens on the Occ3D grid
+    layers: 2                       # global self-attention + camera cross-attention each
+    heads: 4
+    ffn_ratio: 2
+    empty_logit: -2.0               # occupancy offset of cells no voxel reached (learned from here)
+  window_attention:
+    strides: [4]                    # decoder levels with windowed voxel self-attention; [] = none
+    window: [8, 8, 4]               # cells of that level per window
+    heads: 4
+    blocks: 2                       # every second block is shifted by half a window
+    ffn_ratio: 2
+  confidence: true                  # per-voxel P(class is right): the variance the neural map fuses with
 
 render:
   rays_per_view: 4096
@@ -81,6 +95,7 @@ loss:
   teacher_weight: 0.5
   voted_ce_weight: 0.5              # 3D CE on classes voted from 2D pseudo-labels (zero-label)
   depth_weight: 1.0                 # depth head vs projected LiDAR; 0 disables
+  confidence_weight: 0.2            # confidence head vs "was the predicted class right"
   class_weights:
     type: effective_number          # gap #14
     beta: 0.999                     # on mean voxels per frame; see docs/training.md
@@ -100,3 +115,14 @@ train:
 eval:
   use_camera_mask: true
   batch_size: 1
+  neural_map:
+    enabled: false                  # also score each scene's predictions fused over time (minkocc/neural_map.py)
+    init_var: 1.0                   # AME-2 probabilistic winner-take-all fusion
+    tau_min: 0.5
+    valid_ratio: 1.5
+    valid_abs_var: 0.04
+    stochastic: true
+    free_var: 0.2                   # "free" where a LiDAR ray crossed a voxel
+    movable_growth: 0.2             # variance per second; movable classes and free space are forgotten
+    free_growth: 0.1
+    static_growth: 0.0

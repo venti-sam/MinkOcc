@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minkocc"
-version = "2.0.0"
-description = "MinkOcc: label-efficient semantic occupancy prediction from LiDAR and cameras"
+version = "3.0.0"
+description = "MinkOcc-Zero: semantic occupancy prediction from LiDAR and cameras, trained without human labels"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

@@ -1,5 +1,5 @@
 # Fully supervised upper bound: every training frame has Occ3D labels.
-_base_: base.yaml
+_base_: ../base.yaml
 
 data:
   labelled_ratio: 1.0

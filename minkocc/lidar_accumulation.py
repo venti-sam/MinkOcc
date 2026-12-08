@@ -18,6 +18,10 @@ For a target keyframe ``t`` of a scene:
   keyframes near ``t``, stopping ``free_stop_margin`` before each return.
   Occupied voxels and voxels inside a box at ``t`` are never free (rays from
   other times may cross where an object is now).
+* **Mover shadows** (``mover_shadow > 0``, semantic dynamics): the space just
+  behind a movable return of frame ``t`` is unknown unless ``t`` itself sees
+  through it. Without boxes nothing else protects the unseen side of a moving
+  object from the rays of other frames.
 * **Ghosts** (``ghost_passes > 0``): a voxel occupied only by points from
   other frames, but crossed by at least ``ghost_passes`` rays near ``t``,
   is unknown. This catches moving objects the 2D labels missed.
@@ -63,6 +67,11 @@ class AccumulationConfig:
     # Voxels occupied only by other frames' points and crossed by this many
     # rays near t become unknown (moving objects that left trails). 0 disables.
     ghost_passes: int = 0
+    # Semantic dynamics: the space up to this many metres behind a movable
+    # return of frame t stays unknown unless t's own rays see through it. Rays
+    # from other times cross where a moving object is now and would mark its
+    # unseen side free. 0 disables.
+    mover_shadow: float = 0.0
 
 
 @dataclass
@@ -84,6 +93,8 @@ class Frame:
     boxes: dict[str, Box] = field(default_factory=dict)
     # (N,) bool: movable-class points (semantic dynamics), used only in this frame.
     movable: np.ndarray | None = None
+    # (N,) bool: movable-class points found to be parked (accumulated as static).
+    parked: np.ndarray | None = None
 
     def dynamic_mask(self) -> np.ndarray:
         """Points that must not be accumulated as static scene."""
@@ -231,7 +242,6 @@ def raycast_free(
     ends = ends.to(device)
     origin = torch.as_tensor(origin, dtype=torch.float32, device=device).reshape(1, 3)
     free = out if out is not None else torch.zeros(grid.shape, dtype=torch.bool, device=device)
-    flat_free = free.view(-1)
     if len(ends) == 0:
         return free
     vec = ends - origin
@@ -243,6 +253,17 @@ def raycast_free(
     t_end = torch.minimum(t_far, dist - stop_margin)
     ok = t_end > t_near
     dirs, t_near, t_end = dirs[ok], t_near[ok], t_end[ok]
+    if len(dirs) == 0:
+        return free
+    _march(origin, dirs, t_near, t_end, grid, step, chunk, free)
+    return free
+
+
+def _march(origin, dirs, t_near, t_end, grid: GridSpec, step: float, chunk: int, out) -> None:
+    """Mark the voxels on ``origin + dirs * [t_near, t_end)`` in ``out`` (bool),
+    or count the distinct rays crossing each voxel (integer ``out``)."""
+    device = out.device
+    flat_out = out.view(-1)
     size = torch.tensor(grid.shape, device=device)
     strides = torch.tensor([grid.shape[1] * grid.shape[2], grid.shape[2], 1], device=device)
     n_vox = int(np.prod(grid.shape))
@@ -255,13 +276,35 @@ def raycast_free(
         ijk = grid.world_to_index(pts[valid])
         inside = ((ijk >= 0) & (ijk < size)).all(dim=1)
         flat = (ijk[inside] * strides).sum(dim=1)
-        if free.dtype == torch.bool:
-            flat_free[flat] = True
+        if out.dtype == torch.bool:
+            flat_out[flat] = True
         else:
             ray = torch.arange(len(d), device=device)[:, None].expand_as(valid)[valid][inside]
             key = torch.unique(ray * n_vox + flat)  # count each ray once per voxel
-            flat_free.index_add_(0, key % n_vox, torch.ones_like(key, dtype=free.dtype))
-    return free
+            flat_out.index_add_(0, key % n_vox, torch.ones_like(key, dtype=out.dtype))
+
+
+def raycast_shadow(
+    origin, ends, grid: GridSpec, step: float, depth: float, chunk: int = 2048, device="cpu"
+) -> torch.Tensor:
+    """(X, Y, Z) bool: voxels up to ``depth`` metres behind each end point, along its ray."""
+    shadow = torch.zeros(grid.shape, dtype=torch.bool, device=device)
+    ends = torch.as_tensor(ends, dtype=torch.float32, device=device)
+    if len(ends) == 0 or depth <= 0:
+        return shadow
+    origin = torch.as_tensor(origin, dtype=torch.float32, device=device).reshape(1, 3)
+    vec = ends - origin
+    dist = vec.norm(dim=1)
+    keep = dist > 1e-3
+    vec, dist = vec[keep], dist[keep]
+    dirs = vec / dist[:, None]
+    t_near, t_far = ray_aabb(origin.expand_as(dirs), dirs, grid.range_min, grid.range_max)
+    t_start = torch.maximum(t_near, dist)
+    t_end = torch.minimum(t_far, dist + depth)
+    ok = t_end > t_start
+    if ok.any():
+        _march(origin, dirs[ok], t_start[ok], t_end[ok], grid, step, chunk, shadow)
+    return shadow
 
 
 def voxels_in_boxes(
@@ -325,6 +368,9 @@ def build_target(
     count_passes = cfg.ghost_passes > 0
     free = torch.zeros(grid.shape, dtype=torch.int32 if count_passes else torch.bool, device=device)
     step = cfg.ray_step_ratio * grid.voxel_size
+    movers = frames[t].movable
+    shadows = cfg.mover_shadow > 0 and movers is not None and bool(movers.any())
+    own_free = None  # voxels the target frame's own rays cross
     for s in _window(len(frames), t, cfg.free_window):
         f = frames[s]
         ends = apply_transform(target_from_global, f.points)
@@ -333,15 +379,19 @@ def build_target(
             np.floor(ends / (grid.voxel_size / 2)).astype(np.int64), axis=0, return_index=True
         )[1]
         origin = apply_transform(target_from_global, f.sensor_origin[None])[0]
-        raycast_free(
+        own = s == t and shadows
+        cast = raycast_free(
             origin,
             torch.from_numpy(ends[q]).float().to(device),
             grid,
             step,
             cfg.free_stop_margin,
             cfg.chunk_rays,
-            out=free,
+            out=torch.zeros_like(free) if own else free,
         )
+        if own:
+            own_free = cast > 0
+            free = free + cast if count_passes else free | cast
     passes = free.cpu().numpy()
     free = passes > 0
     in_box = voxels_in_boxes(
@@ -350,6 +400,19 @@ def build_target(
     state = np.full(grid.shape, STATE_UNKNOWN, dtype=np.uint8)
     state[free & ~in_box] = STATE_FREE
     state[occupied] = STATE_OCCUPIED
+    if shadows:
+        f = frames[t]
+        ends = apply_transform(target_from_global, f.points[movers])
+        ends = ends[
+            np.unique(
+                np.floor(ends / (grid.voxel_size / 2)).astype(np.int64), axis=0, return_index=True
+            )[1]
+        ]
+        origin = apply_transform(target_from_global, f.sensor_origin[None])[0]
+        shadow = raycast_shadow(origin, ends, grid, step, cfg.mover_shadow, cfg.chunk_rays, device)
+        if own_free is not None:
+            shadow &= ~own_free
+        state[shadow.cpu().numpy() & (state == STATE_FREE)] = STATE_UNKNOWN
     if count_passes:
         now = voxel_counts(apply_transform(target_from_global, frames[t].points), grid) > 0
         state[occupied & ~now & (passes >= cfg.ghost_passes)] = STATE_UNKNOWN

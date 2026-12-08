@@ -1,6 +1,6 @@
 """Create (or check) the labelled/unlabelled scene split named in a config (gap #7).
 
-    python scripts/make_split.py configs/minkocc_semi10.yaml
+    python scripts/make_split.py configs/labelled/semi10.yaml
 
 Scenes are drawn in a seeded random order until the labelled frames reach
 ``data.labelled_ratio``; the split is saved to ``data.split_file`` and reused by

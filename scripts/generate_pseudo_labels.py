@@ -1,7 +1,7 @@
 """Generate 2D pseudo-labels with Grounding-DINO + SAM (gaps #11, #12).
 
     pip install -e .[pseudo]
-    python scripts/generate_pseudo_labels.py configs/minkocc_semi10.yaml --device cuda
+    python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --device cuda
     # in parallel: --shard 0 --num-shards 8
 
 Covers all Occ3D classes except "others" (prompts in

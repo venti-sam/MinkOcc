@@ -1,4 +1,27 @@
-# Gap analysis: status
+# Status
+
+What exists, where it is, and what tests it. First the parts that make up
+MinkOcc-Zero, then the gap analysis of the first release that the rewrite
+started from, then what is still open.
+
+## MinkOcc-Zero
+
+| Part | What | Code | Tests |
+|:--|:--|:--|:--|
+| Zero-label targets | 2D pseudo-labels voted into voxel classes over all views (range-image and z-buffer visibility, edge down-weighting); movable classes kept in their own frame instead of 3D boxes; ghost voxels made unknown | `label_lifting.py`, `lidar_accumulation.py`, `scripts/build_lidar_targets.py --dynamic semantic --semantics` | `test_label_lifting` |
+| Parked objects | Movable-class points that other keyframes re-observe and never see through are accumulated like static structure | `label_lifting.parked_points` | `test_label_lifting::test_parked_points_are_found_without_boxes` |
+| Mover shadows | Voxels behind a moving object's returns are unknown, not free | `lidar_accumulation.raycast_shadow`, `build_target` | `test_label_lifting::test_space_behind_a_mover_is_unknown_not_free` |
+| Zero-label training | Empty split, voted 3D CE, class weights from voted targets, EMA teacher for the voxels the votes leave open | `configs/minkocc_zero.yaml`, `losses.py`, `targets.py` | `test_engine::test_zero_label_training` |
+| Deformable camera fusion | Multi-camera, multi-scale deformable cross-attention at the input voxels, in the bottleneck and at the final voxels | `models/fusion.py`, `models/minkocc.py` | `test_fusion`, `test_model_smoke` |
+| Depth head | Depth bins supervised by projected LiDAR; depth-aware attention | `models/fusion.py`, `data/dataset.lidar_depth_map`, `losses.depth_loss` | `test_fusion` |
+| Transformer bottleneck | Every stride-8 cell a token; global self-attention and camera cross-attention; occupancy proposed for the whole grid | `models/voxel_transformer.DenseBottleneck`, `models/sparse_unet.py` | `test_voxel_transformer` |
+| Window attention | Swin-style voxel self-attention at stride 4 | `models/voxel_transformer.WindowAttention` | `test_voxel_transformer` |
+| Confidence head | Per-voxel P(class is right), trained against the targets | `models/minkocc.py`, `losses.confidence_loss` | `test_voxel_transformer::test_confidence_head_learns_whether_the_class_is_right` |
+| Neural map | World-aligned (label, variance) map, AME-2 winner-take-all fusion, ageing of movable classes and free space, three states | `neural_map.py` | `test_neural_map` |
+| Scene-ordered evaluation | Single-frame and fused scores side by side; whole scenes per process | `eval/evaluator.py` | `test_neural_map::test_evaluation_scores_the_fused_predictions` |
+| Benchmark | Time and memory of a config on a synthetic full-size scene | `scripts/benchmark.py` | run by hand |
+
+## Gap analysis of the first release
 
 Each item of the gap analysis, what was done and where it is tested.
 "Synthetic" tests use a nuScenes-like scene with exact, known geometry
@@ -20,7 +43,7 @@ coordinates.
 | 10 | Ignore unobserved voxels | Done. Unknown state, ignored by BCE and CE. | `targets.py` | `test_targets_losses` |
 | 11 | 2D labels for all classes | Done. Prompts for every Occ3D class but "others", plus sky; Occ3D label space. | `data/pseudo_labels.py` | `test_pseudo_labels_and_configs` |
 | 12 | Pseudo-label and accumulation scripts | Done. | `scripts/` | logic tested; model calls not run |
-| 13 | Mean-teacher 3D pseudo-labels; ray-cast free space | Done. EMA teacher (`minkocc_semi10_teacher.yaml`); free space in the LiDAR targets. | `models/teacher.py`, `lidar_accumulation.py` | `test_model_smoke`, `test_engine` |
+| 13 | Mean-teacher 3D pseudo-labels; ray-cast free space | Done. EMA teacher (`labelled/semi10_teacher.yaml`, `minkocc_zero.yaml`); free space in the LiDAR targets. | `models/teacher.py`, `lidar_accumulation.py` | `test_model_smoke`, `test_engine` |
 | 14 | Effective-number class weights | Done. From the labelled split; see `docs/training.md` for beta. | `losses.py` | `test_targets_losses`, `test_engine` |
 | 15 | Render probabilities at reduced resolution, opacity term, loss normalisation | Done. Coverage term, no depth term. | `losses.render_loss`, `rendering.py` | `test_rendering`, `test_model_smoke` |
 | 16 | SE blocks and multi-sweep input as options | Done. `model.backbone.se_reduction`, `data.num_sweeps`. | `models/sparse_unet.py`, `data/dataset.py` | `test_model_smoke` (SE on) |
@@ -45,25 +68,27 @@ Other bugs found and fixed along the way:
   with a 1 mm margin for float32 rounding on the GPU.
 * **Mixed precision.** With `train.amp=true` the sparse convolution added
   bf16 products into a float32 buffer and crashed. GEMMs now run in the
-  autocast dtype and sums accumulate in float32.
+  autocast dtype and sums accumulate in float32. Window attention had the
+  same kind of bug and is tested under autocast too.
+* **Free space behind moving objects.** With box-free dynamics, rays from
+  other keyframes marked the far side of a moving object as free. It is now
+  unknown (mover shadows, above).
 
-Beyond the gap analysis:
+## Still open
 
-| Addition | What | Code | Tests |
-|:--|:--|:--|:--|
-| Zero-label targets | 2D pseudo-labels voted into voxel classes over all views (range-image and z-buffer visibility, edge down-weighting); movable classes kept in their own frame instead of 3D boxes; ghost voxels made unknown | `label_lifting.py`, `lidar_accumulation.py`, `scripts/build_lidar_targets.py --dynamic semantic --semantics` | `test_label_lifting` |
-| Zero-label training | Empty split, voted 3D CE, class weights from voted targets | `configs/minkocc_zero.yaml`, `losses.py`, `targets.py` | `test_engine::test_zero_label_training` |
-| Deformable camera fusion | Multi-camera, multi-scale deformable cross-attention at the input voxels, a decoder level and the final voxels | `models/fusion.py`, `models/minkocc.py` | `test_fusion`, `test_model_smoke` |
-| Depth head | Depth bins supervised by projected LiDAR; depth-aware attention | `models/fusion.py`, `data/dataset.lidar_depth_map`, `losses.depth_loss` | `test_fusion` |
-
-Still open:
-
-* Re-running the 10% baseline on nuScenes. It needs data and GPUs. The
-  guideline asks for it before any architecture change, so run it with
-  `model.fusion.type=point model.depth.enabled=false` too (see
-  `docs/training.md`), to keep the protocol fixes and the new fusion apart.
-* Speed of the default sparse backend. On an RTX 5080 with synthetic
-  full-size inputs: 280-345 ms per batch-2 training step in fp32 (the lower
-  figure with the paper's per-point fusion), about 95 ms per inference frame,
-  mostly in the sparse network. An spconv or MinkowskiEngine adapter can be
-  plugged in through `minkocc.sparse.register_backend`.
+* **Any training run on real data.** Nothing above has an accuracy number.
+  The order that makes sense: build the zero-label targets for a few scenes
+  and compare them with Occ3D; train `minkocc_zero_mini.yaml` end to end;
+  then `minkocc_zero.yaml` and the ablations in `docs/training.md`.
+* **Tuning.** The target builder's thresholds (votes, windows, ghost rule,
+  mover shadow, parked test) and the neural map's constants are defaults.
+* **A ground-height output.** AME-2's map is an elevation map; a per-column
+  ground height with a variance would be the direct counterpart and is not
+  implemented.
+* **The label-using references** (`configs/labelled/`) have not been re-run
+  either; the paper's 10% number is the comparison point for zero-label.
+* **Speed of the default sparse backend.** On an RTX 5080 with a synthetic
+  full-size scene: 420-435 ms per batch-2 training step in fp32 (340 ms with
+  AMP) and about 105 ms per inference frame, mostly in the sparse network.
+  An spconv or MinkowskiEngine adapter can be plugged in through
+  `minkocc.sparse.register_backend`.

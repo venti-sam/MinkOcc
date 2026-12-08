@@ -1,0 +1,10 @@
+# Ablation: several LiDAR sweeps as input (the keyframe plus the 4 before it,
+# about 0.2 s, each point tagged with its time lag). Denser input, at the cost
+# of smeared moving objects. The targets are the same as for minkocc_zero.
+_base_: ../minkocc_zero.yaml
+
+data:
+  num_sweeps: 5
+
+train:
+  work_dir: work_dirs/ablations/sweeps5

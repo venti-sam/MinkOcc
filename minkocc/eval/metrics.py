@@ -102,4 +102,14 @@ def format_metrics(result: dict) -> str:
         for key in sorted(k for k in result if k.startswith("RayIoU@")):
             lines.append(f"{key:<22}{result[key]:8.2f}")
     lines.append(f"frames: {result['num_frames']}")
+    fused = result.get("neural_map")
+    if fused:
+        lines += ["", "With the neural map (each scene's predictions fused over time):"]
+        lines.append(format_metrics(fused))
+        lines.append(f"unknown voxels (scored as free): {fused['unknown_fraction'] * 100:.1f}%")
+        for key in ("mIoU", "geometry_IoU", "RayIoU"):
+            if key in fused:
+                lines.append(
+                    f"{key}: {result[key]:.2f} -> {fused[key]:.2f} ({fused[key] - result[key]:+.2f})"
+                )
     return "\n".join(lines)

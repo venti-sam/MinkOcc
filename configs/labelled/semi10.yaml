@@ -1,11 +1,12 @@
-# Recommended 10% semi-supervised baseline (gaps #6, #7, #9, #10).
+# 10% semi-supervised reference: Occ3D labels for a tenth of the scenes
+# (gaps #6, #7, #9, #10). The main line trains without labels: ../minkocc_zero.yaml.
 #
 # 1. warmup (epochs 0-5): labelled frames only, Occ3D BCE + 3D CE.
 # 2. semi (epochs 6-29): every batch has 1 labelled + 1 unlabelled frame.
 #    Labelled frames keep Occ3D BCE + 3D CE; unlabelled frames get BCE from
 #    LiDAR-accumulation targets; all frames get the 2D rendering loss.
 # Needs: scripts/build_lidar_targets.py and 2D pseudo-labels (docs/data.md).
-_base_: base.yaml
+_base_: ../base.yaml
 
 data:
   labelled_ratio: 0.1

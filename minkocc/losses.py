@@ -192,6 +192,23 @@ def semantic_ce(
     return torch.stack(per_sample).mean()
 
 
+def confidence_loss(
+    out: OccOutput, semantics: torch.Tensor, has_target: torch.Tensor
+) -> torch.Tensor:
+    """BCE of the confidence head against "the predicted class is the target's".
+
+    Only voxels with a class target count (free voxels included: a voxel
+    predicted where the target is free is wrong). The class head gets no
+    gradient from this loss.
+    """
+    labels, _ = lookup_grid(semantics, out.coords, 1, fill=IGNORE_LABEL)
+    valid = (labels != IGNORE_LABEL) & has_target[out.coords[:, 0]]
+    if out.conf_logits is None or not valid.any():
+        return out.logits.sum() * 0.0
+    right = out.logits.detach().argmax(dim=1)[valid] == labels[valid]
+    return F.binary_cross_entropy_with_logits(out.conf_logits[valid].float(), right.float())
+
+
 # ---------------------------------------------------------------------------
 # 2D rendering loss
 # ---------------------------------------------------------------------------
@@ -351,6 +368,10 @@ class Objective:
             )
             losses["ce3d_teacher"] = lc.teacher_weight * semantic_ce(
                 out, teacher, ~targets.has_occ3d_semantics, cw
+            )
+        if out.conf_logits is not None and lc.confidence_weight > 0:
+            losses["confidence"] = lc.confidence_weight * confidence_loss(
+                out, targets.semantics, targets.has_semantics
             )
         if out.depth_logits is not None and "depth_target" in batch and lc.depth_weight > 0:
             losses["depth"] = lc.depth_weight * depth_loss(

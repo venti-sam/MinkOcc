@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite the paper below."
-title: "MinkOcc"
+title: "MinkOcc-Zero"
 authors:
   - family-names: Sze
     given-names: Samuel

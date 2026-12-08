@@ -149,6 +149,34 @@ class DecoderConfig:
 
 
 @dataclass
+class BottleneckConfig:
+    """Dense transformer bottleneck on one coarse decoder level
+    (minkocc/models/voxel_transformer.py)."""
+
+    # "transformer": every cell of the level at ``stride`` becomes a token
+    # (global self-attention + camera cross-attention), so occupancy is
+    # proposed for the whole scene. "none": the sparse-conv decoder alone.
+    type: str = "transformer"
+    stride: int = 8
+    layers: int = 2
+    heads: int = 4
+    ffn_ratio: int = 2
+    # Initial occupancy logit offset of the cells no voxel had reached.
+    empty_logit: float = -2.0
+
+
+@dataclass
+class WindowAttentionConfig:
+    """Self-attention among the voxels of each window of a decoder level."""
+
+    strides: tuple[int, ...] = (4,)  # decoder levels; () disables
+    window: tuple[int, int, int] = (8, 8, 4)  # cells of that level
+    heads: int = 4
+    blocks: int = 2  # every second block is shifted by half a window
+    ffn_ratio: int = 2
+
+
+@dataclass
 class ModelConfig:
     num_classes: int = 18
     image: ImageEncoderConfig = field(default_factory=ImageEncoderConfig)
@@ -157,6 +185,11 @@ class ModelConfig:
     decoder: DecoderConfig = field(default_factory=DecoderConfig)
     fusion: FusionConfig = field(default_factory=FusionConfig)
     depth: DepthConfig = field(default_factory=DepthConfig)
+    bottleneck: BottleneckConfig = field(default_factory=BottleneckConfig)
+    window_attention: WindowAttentionConfig = field(default_factory=WindowAttentionConfig)
+    # Per-voxel confidence head: the probability that the voxel's class is
+    # right. It is the precision the neural map fuses frames with.
+    confidence: bool = True
     sparse_backend: str = "torch"
 
 
@@ -187,6 +220,7 @@ class LossConfig:
     teacher_weight: float = 0.5  # CE on teacher pseudo-labels
     voted_ce_weight: float = 0.5  # 3D CE on classes voted into the LiDAR targets
     depth_weight: float = 1.0  # depth-bin CE of the depth head against projected LiDAR
+    confidence_weight: float = 0.2  # BCE of the confidence head against "class is right"
     class_weights: ClassWeightConfig = field(default_factory=ClassWeightConfig)
 
 
@@ -237,6 +271,33 @@ class TrainConfig:
 
 
 @dataclass
+class NeuralMapConfig:
+    """Fusing the predictions of a scene over time (:mod:`minkocc.neural_map`)."""
+
+    enabled: bool = False  # evaluation also reports the fused predictions
+    # Probabilistic winner-take-all fusion (AME-2, arXiv 2601.08485, eqs. 6-8).
+    init_var: float = 1.0  # variance of a voxel nothing is known about
+    tau_min: float = 0.5  # an observation counts as no surer than tau_min x the stored variance
+    valid_ratio: float = 1.5  # observations less sure than valid_ratio x the stored one are ignored
+    valid_abs_var: float = 0.04  # ... unless their variance is below this
+    stochastic: bool = True  # false: the lower variance always wins
+    seed: int = 0
+    # Observations of one frame.
+    min_var: float = 0.01  # floor of the variance from the confidence head
+    free_var: float = 0.2  # variance of "free" for voxels a LiDAR ray crossed
+    free_stop_margin: float = 0.4  # metres before each return that stay unobserved
+    ray_step_ratio: float = 0.5  # ray-marching step as a fraction of the voxel size
+    # Ageing: variance added per second. Movable and free voxels that reach
+    # init_var are forgotten; static voxels are kept.
+    movable_growth: float = 0.2
+    free_growth: float = 0.1
+    static_growth: float = 0.0
+    # Map size in cells beyond the ego grid at any heading.
+    margin_xy: int = 2
+    margin_z: int = 4
+
+
+@dataclass
 class EvalConfig:
     use_camera_mask: bool = True
     max_samples: int = 0  # 0 = whole split
@@ -245,6 +306,7 @@ class EvalConfig:
     # Reproduce the original release: ground truth outside the camera mask set
     # to free before ray casting (not the standard protocol).
     rayiou_legacy_gt_camera_mask: bool = False
+    neural_map: NeuralMapConfig = field(default_factory=NeuralMapConfig)
 
 
 @dataclass
@@ -397,6 +459,20 @@ def _validate(cfg: Config) -> None:
         bad = set(m.fusion.decoder_strides) - allowed
         if bad:
             raise ValueError(f"model.fusion.decoder_strides {sorted(bad)} not in {sorted(allowed)}")
+    n = len(m.backbone.planes)
+    levels = {2**i: m.backbone.planes[i - 1] for i in range(1, n)}  # decoder stride -> channels
+    if m.bottleneck.type not in ("transformer", "none"):
+        raise ValueError(f"unknown model.bottleneck.type {m.bottleneck.type!r}")
+    if m.bottleneck.type == "transformer":
+        if m.bottleneck.stride not in levels:
+            raise ValueError(f"model.bottleneck.stride must be one of {sorted(levels)}")
+        if levels[m.bottleneck.stride] % m.bottleneck.heads:
+            raise ValueError("model.bottleneck.heads must divide that level's channels")
+    for s in m.window_attention.strides:
+        if s not in levels:
+            raise ValueError(f"model.window_attention.strides {s} not in {sorted(levels)}")
+        if levels[s] % m.window_attention.heads:
+            raise ValueError("model.window_attention.heads must divide that level's channels")
     lo, hi, step = m.depth.bins
     if m.depth.enabled and not (0 < lo < hi and step > 0):
         raise ValueError("model.depth.bins must be (min > 0, max > min, step > 0)")

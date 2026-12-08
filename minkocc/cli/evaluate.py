@@ -1,10 +1,12 @@
 """Evaluate a checkpoint on the Occ3D-nuScenes validation split.
 
-    minkocc-eval configs/minkocc_semi10.yaml work_dirs/minkocc_semi10/latest.pth
+    minkocc-eval configs/minkocc_zero.yaml work_dirs/minkocc_zero/latest.pth
     torchrun --nproc_per_node 8 -m minkocc.cli.evaluate CONFIG CHECKPOINT
 
 Reports the standard Occ3D mIoU (camera-mask voxels only, for prediction and
-ground truth alike) and geometry IoU.
+ground truth alike), geometry IoU and RayIoU, frame by frame. With
+``eval.neural_map.enabled=true`` (the default of minkocc_zero.yaml) it also
+reports them for each scene's predictions fused over time by the neural map.
 """
 
 from __future__ import annotations

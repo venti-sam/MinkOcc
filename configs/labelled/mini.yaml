@@ -1,5 +1,6 @@
-# nuScenes-mini debugging run (scripts/create_infos.py --version v1.0-mini).
-_base_: minkocc_semi10.yaml
+# nuScenes-mini debugging run with Occ3D labels (scripts/create_infos.py
+# --version v1.0-mini). Without labels: ../minkocc_zero_mini.yaml.
+_base_: semi10.yaml
 
 data:
   train_info: data/nuscenes/minkocc_infos_mini_train.pkl

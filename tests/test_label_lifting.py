@@ -5,15 +5,24 @@ import json
 import numpy as np
 import torch
 
-from minkocc.constants import FREE_LABEL, IGNORE_LABEL, OCC3D_CLASSES, STATE_OCCUPIED, STATE_UNKNOWN
+from minkocc.constants import (
+    FREE_LABEL,
+    IGNORE_LABEL,
+    OCC3D_CLASSES,
+    STATE_FREE,
+    STATE_OCCUPIED,
+    STATE_UNKNOWN,
+)
 from minkocc.data.splits import load_or_create_split, make_scene_split
 from minkocc.geometry import apply_transform, intrinsics_to_4x4, invert_pose
 from minkocc.label_lifting import (
     VoteConfig,
     frame_views,
     lift_scene,
+    make_range_image,
     make_view,
     movable_points,
+    parked_points,
     view_votes,
     voxel_semantics,
 )
@@ -137,12 +146,27 @@ def _block(centre):
     return np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3) + centre
 
 
-def _frames_with_mover(acc, mover_movable):
+def _hidden_by_block(points, sensor, centre):
+    """(N,) bool: the segment sensor -> point crosses the block (slab test)."""
+    lo, hi = np.asarray(centre) - 0.5, np.asarray(centre) + 0.4
+    d = points - sensor
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t0, t1 = (lo - sensor) / d, (hi - sensor) / d
+    near, far = np.minimum(t0, t1).max(axis=1), np.maximum(t0, t1).min(axis=1)
+    return (near < far) & (far > 0) & (near < 1)
+
+
+def _frames_with_mover(acc, mover_movable, first_hits=False):
     """Frame 0: a block at x=5 (the mover) in front of a wall at x=10. Frame 1:
-    the block has left; the wall is seen through where it was."""
+    the block has left; the wall is seen through where it was. With
+    ``first_hits`` frame 0 has no wall returns behind the block, as a real scan."""
     frames = []
     for f in range(2):
-        pts = [_wall(10.0)] + ([_block([5.0, 0.0, 0.6])] if f == 0 else [])
+        wall = _wall(10.0)
+        if f == 0 and first_hits:
+            sensor = LIDAR2EGO[:3, 3]
+            wall = wall[~_hidden_by_block(wall, sensor, [5.0, 0.0, 0.6])]
+        pts = [wall] + ([_block([5.0, 0.0, 0.6])] if f == 0 else [])
         pts = np.concatenate(pts)
         lidar_pts = apply_transform(invert_pose(LIDAR2EGO), pts)
         frame = make_frame(f"f{f}", lidar_pts, LIDAR2EGO, np.eye(4), [], acc)
@@ -174,6 +198,55 @@ def test_ghost_voxels_crossed_by_rays_become_unknown():
     assert cleared.state[centre] == STATE_UNKNOWN
     wall = tuple(GRID.world_to_index(np.array([[10.0, 0.0, 0.6]]))[0])
     assert cleared.state[wall] == STATE_OCCUPIED  # hit at frame 1 itself: kept
+
+
+def test_space_behind_a_mover_is_unknown_not_free():
+    """Frame 1's rays cross where the block is at frame 0. Without a shadow the
+    block's unseen far side is free at frame 0; with one it is unknown."""
+    behind = tuple(GRID.world_to_index(np.array([[6.2, 0.0, 0.3]]))[0])  # just past the block
+    far = tuple(GRID.world_to_index(np.array([[9.0, 0.0, 0.6]]))[0])  # past the shadow
+    beside = tuple(GRID.world_to_index(np.array([[5.0, 1.0, 0.6]]))[0])  # frame 0 sees through
+    front = tuple(GRID.world_to_index(np.array([[3.0, 0.0, 0.6]]))[0])
+    plain = AccumulationConfig()
+    state = build_target(_frames_with_mover(plain, True, True), 0, GRID, plain).state
+    assert state[behind] == STATE_FREE  # the error this option removes
+    acc = AccumulationConfig(mover_shadow=2.0)
+    state = build_target(_frames_with_mover(acc, True, True), 0, GRID, acc).state
+    assert state[behind] == STATE_UNKNOWN
+    assert state[far] == STATE_FREE and state[beside] == STATE_FREE and state[front] == STATE_FREE
+    # At frame 1 the block is gone: nothing is shadowed there.
+    state = build_target(_frames_with_mover(acc, True, True), 1, GRID, acc).state
+    assert state[behind] == STATE_FREE
+
+
+def test_parked_points_are_found_without_boxes():
+    """Five scans from a moving sensor. One block stays put, one is there in
+    the first scan only: the beams of later scans pass through its place."""
+    cfg = VoteConfig()
+    # Only the faces towards the sensors, as a scan returns them.
+    face = _block([0.0, 0.0, 0.6])
+    face = face[face[:, 0] < -0.45]
+    parked_block, gone_block = face + [8.0, -1.5, 0.0], face + [8.0, 1.5, 0.0]
+    points, movable, ranges = [], [], []
+    for f in range(5):
+        parts = [_wall(20.0), parked_block] + ([gone_block] if f == 0 else [])
+        pts = torch.tensor(np.concatenate(parts), dtype=torch.float32)
+        points.append(pts)
+        movable.append((pts[:, 0] < 15).numpy())
+        ranges.append(make_range_image(pts, [0.5 * f, 0.0, 1.8], cfg))
+    parked = parked_points(points, movable, ranges, cfg)
+    first = points[0].numpy()
+    stays = movable[0] & (first[:, 1] < 0)
+    leaves = movable[0] & (first[:, 1] > 0)
+    assert parked[0][stays].mean() > 0.9
+    assert not parked[0][leaves].any()
+    assert all(p[m].mean() > 0.9 for p, m in zip(parked[1:], movable[1:]))
+    assert not any(p[~m].any() for p, m in zip(parked, movable))
+    # Too few other keyframes: nothing is called parked.
+    few = parked_points(points[:2], movable[:2], ranges[:2], cfg)
+    assert not any(p.any() for p in few)
+    off = parked_points(points, movable, ranges, VoteConfig(parked_min_support=0))
+    assert not any(p.any() for p in off)
 
 
 def test_zero_ratio_split_has_no_labelled_scenes(tmp_path):

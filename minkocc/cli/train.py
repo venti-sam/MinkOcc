@@ -1,7 +1,7 @@
-"""Train MinkOcc.
+"""Train MinkOcc-Zero.
 
-    minkocc-train configs/minkocc_semi10.yaml [key=value ...]
-    torchrun --nproc_per_node 8 -m minkocc.cli.train configs/minkocc_semi10.yaml
+    minkocc-train configs/minkocc_zero.yaml [key=value ...]
+    torchrun --nproc_per_node 8 -m minkocc.cli.train configs/minkocc_zero.yaml
 
 Overrides use dotted keys, e.g. ``train.lr=2e-4 data.batch_size=1``.
 """

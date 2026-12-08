@@ -162,7 +162,9 @@ def test_dataset_depth_targets_and_gradients(synthetic_root):
     losses = Objective(cfg, GRID, None)(out, batch, targets, phase)
     assert losses["depth"] > 0
     sum(losses.values()).backward()
-    for module in (model.depth_head, model.input_fusion, model.decoder.fusers, model.final_fusion):
+    # The stride-8 camera attention lives in the dense bottleneck's layers.
+    stride8 = model.decoder.bottleneck.layers[0].camera
+    for module in (model.depth_head, model.input_fusion, stride8, model.final_fusion):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
 
 

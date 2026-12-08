@@ -4,6 +4,12 @@ The decoder grows voxels with generative transposed convolutions and prunes
 them with a per-level occupancy classifier. During training, voxels that are
 occupied in the target are always kept at the intermediate levels, so the
 finer levels can learn from them even before the classifier is accurate.
+
+Attention can be added to the decoder levels
+(:mod:`minkocc.models.voxel_transformer`): window self-attention among a
+level's voxels, and a dense bottleneck that turns one coarse level into a
+token for every cell of the grid, so that level's classifier proposes
+occupancy for the whole scene instead of only next to existing voxels.
 """
 
 from __future__ import annotations
@@ -107,6 +113,10 @@ class GenerativeDecoder(nn.Module):
     """Args:
     fusers: optional {stride: module} applied to that level's voxels (with the
         camera context) before its occupancy classifier.
+    bottleneck: optional dense transformer bottleneck; it replaces the fuser
+        of its level and makes that level dense.
+    window_attention: optional {stride: module} of voxel self-attention,
+        applied to that level's voxels first.
     """
 
     def __init__(
@@ -114,9 +124,15 @@ class GenerativeDecoder(nn.Module):
         in_channels: tuple[int, ...],
         cfg: DecoderConfig,
         fusers: dict[int, nn.Module] | None = None,
+        bottleneck: nn.Module | None = None,
+        window_attention: dict[int, nn.Module] | None = None,
     ):
         super().__init__()
         self.fusers = nn.ModuleDict({str(s): m for s, m in (fusers or {}).items()})
+        self.bottleneck = bottleneck
+        self.window_attention = nn.ModuleDict(
+            {str(s): m for s, m in (window_attention or {}).items()}
+        )
         n = len(in_channels)
         if len(cfg.upsample_kernels) != n - 1:
             raise ValueError("need one upsample kernel per decoder level")
@@ -130,9 +146,16 @@ class GenerativeDecoder(nn.Module):
         self.out_channels = cfg.out_channels
 
     @staticmethod
-    def _prune(x: SparseTensor, keep: torch.Tensor) -> SparseTensor:
-        # If nothing passes (early in training) keep everything, as the original did.
-        return x.prune(keep) if bool(keep.any()) else x
+    def _prune(
+        x: SparseTensor, keep: torch.Tensor, fallback: torch.Tensor | None = None
+    ) -> SparseTensor:
+        # If nothing passes (early in training) keep everything, as the original
+        # did; after a dense bottleneck, everything a voxel had reached.
+        if bool(keep.any()):
+            return x.prune(keep)
+        if fallback is not None and bool(fallback.any()):
+            return x.prune(fallback)
+        return x
 
     def forward(
         self,
@@ -144,14 +167,21 @@ class GenerativeDecoder(nn.Module):
         levels: list[DecoderLevel] = []
         for idx, i in enumerate(range(len(feats) - 1, 0, -1)):
             out = self.up[idx](out) + feats[i - 1]
-            if context is not None and str(out.stride) in self.fusers:
+            if str(out.stride) in self.window_attention:
+                out = self.window_attention[str(out.stride)](out)
+            empty = None
+            if self.bottleneck is not None and out.stride == self.bottleneck.stride:
+                out, empty = self.bottleneck(out, context)
+            elif context is not None and str(out.stride) in self.fusers:
                 out = self.fusers[str(out.stride)](out, context)
             logits = self.cls[idx](out).feats[:, 0]
+            if empty is not None:
+                logits = logits + self.bottleneck.empty_logit.to(logits.dtype) * empty
             levels.append(DecoderLevel(out.coords, out.stride, logits))
             keep = logits.detach() > 0
             if self.training and keep_fn is not None:
                 keep = keep | keep_fn(out.coords, out.stride)
-            out = self._prune(out, keep)
+            out = self._prune(out, keep, None if empty is None else ~empty)
         out = self.final(out)
         logits = self.final_cls(out).feats[:, 0]
         levels.append(DecoderLevel(out.coords, out.stride, logits))

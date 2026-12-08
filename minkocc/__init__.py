@@ -1,3 +1,3 @@
-"""MinkOcc: label-efficient semantic occupancy prediction from LiDAR and cameras."""
+"""MinkOcc-Zero: semantic occupancy prediction from LiDAR and cameras, trained without human labels."""
 
-__version__ = "2.0.0"
+__version__ = "3.0.0"

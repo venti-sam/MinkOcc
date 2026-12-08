@@ -1,0 +1,42 @@
+# MinkOcc-Zero on nuScenes-mini: a debugging run of the whole zero-label
+# pipeline (scripts/create_infos.py --version v1.0-mini, then the same
+# preparation as minkocc_zero.yaml with this config).
+_base_: minkocc_zero.yaml
+
+data:
+  train_info: data/nuscenes/minkocc_infos_mini_train.pkl
+  val_info: data/nuscenes/minkocc_infos_mini_val.pkl
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero_mini
+  batch_size: 1
+  num_workers: 2
+
+model:
+  image:
+    depth: 18
+    fpn_channels: 64
+
+loss:
+  class_weights:
+    counts_file: data/nuscenes/minkocc/class_counts_zero_mini.json
+
+train:
+  work_dir: work_dirs/minkocc_zero_mini
+  epochs: 4
+  eval_interval: 2
+  log_interval: 10
+  phases:
+    - name: pseudo3d
+      until_epoch: 2
+      sampler: all
+      occ3d: false
+      lidar: true
+      lidar_semantics: true
+      render: true
+    - name: self_training
+      until_epoch: 4
+      sampler: all
+      occ3d: false
+      lidar: true
+      lidar_semantics: true
+      render: true
+      teacher: true
