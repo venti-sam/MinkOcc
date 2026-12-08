@@ -3,23 +3,39 @@
 #   docker/start.sh                                  build, then replace the container (does not ask)
 #   NUSCENES_DIR=/path/to/nuscenes docker/start.sh   mount a nuScenes root (+ Occ3D gts/) at data/nuscenes
 #   BASE=pytorch/pytorch:<tag> docker/start.sh       another PyTorch / CUDA base image
-# The container idles (sleep infinity) with all GPUs, the host network and host IPC (DataLoader workers and DDP need
-# the shared memory). Work happens in shells opened with docker/join.sh. Code, data/, work_dirs/ and wandb/ live in
-# the bind-mounted repo; model downloads (Hugging Face, torchvision) in the volume minkocc-cache, which a rebuild
-# keeps. Anything installed only inside the old container is lost. A failed build leaves the old container running.
+#   MINKOCC_CONTAINER=name docker/start.sh           another container name (join.sh and stop.sh read it too)
+# The image holds the dependencies only; this repository is bind-mounted at /workspace/minkocc, so the container
+# always runs the code that is on disk. It idles (sleep infinity) with all GPUs, the host network and host IPC
+# (DataLoader workers and DDP need the shared memory). Work happens in shells opened with docker/join.sh. Code,
+# data/, work_dirs/ and wandb/ live in the mounted repo; model downloads (Hugging Face, torchvision) in the volume
+# minkocc-cache, which a rebuild keeps. Anything installed only inside the old container is lost. A failed build
+# leaves the old container running.
+# From a linked git worktree the container is named minkocc-<worktree folder>, so the main one is not replaced, and
+# the main checkout's .git is mounted read-only so that git status, diff and log work inside (commit on the host).
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-NAME=${MINKOCC_CONTAINER:-minkocc}
 IMAGE=${MINKOCC_IMAGE:-minkocc:latest}
-CACHE_VOLUME=$NAME-cache
+CACHE_VOLUME=${MINKOCC_CACHE_VOLUME:-minkocc-cache}
 WORKDIR=/workspace/minkocc
 
 case "${1:-}" in
-    -h|--help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 
+# In a linked worktree .git is a file that points into the main checkout's .git directory.
+default_name=minkocc
+git_common=""
+if [ -f "$REPO/.git" ]; then
+    git_common=$(cd "$REPO" && readlink -f "$(git rev-parse --git-common-dir)")
+    default_name=minkocc-$(basename "$REPO")
+fi
+NAME=${MINKOCC_CONTAINER:-$default_name}
+
 mounts=(-v "$REPO:$WORKDIR" -v "$CACHE_VOLUME:/home/minkocc/.cache" -v /etc/localtime:/etc/localtime:ro)
+if [ -n "$git_common" ]; then
+    mounts+=(-v "$git_common:$git_common:ro")
+fi
 # Bulk data kept under ~/data and symlinked into the repo: mount it at the same path, or the symlinks dangle.
 if [ -d "$HOME/data" ]; then
     mounts+=(-v "$HOME/data:$HOME/data")
@@ -63,4 +79,10 @@ docker run -d --name "$NAME" \
     -w "$WORKDIR" \
     "$IMAGE" > /dev/null
 
-echo "Container $NAME is running from $IMAGE. Enter it with: docker/join.sh"
+# The code comes from the mount, so this fails if the mount is wrong.
+docker exec "$NAME" python -c "import minkocc; print('minkocc', minkocc.__version__, 'from', minkocc.__file__)"
+if [ "$NAME" = minkocc ]; then
+    echo "Container $NAME is running from $IMAGE. Enter it with: docker/join.sh"
+else
+    echo "Container $NAME is running from $IMAGE. Enter it with: MINKOCC_CONTAINER=$NAME docker/join.sh"
+fi

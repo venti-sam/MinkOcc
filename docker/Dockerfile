@@ -1,15 +1,21 @@
 # syntax=docker/dockerfile:1
 #
-# minkocc: long-lived dev/training container. Built and run by docker/start.sh.
+# minkocc: long-lived dev/training container for MinkOcc-Zero. Built and run by docker/start.sh.
 #   - PyTorch 2.7 with CUDA 12.8 (RTX 50xx / Blackwell needs CUDA >= 12.8), Python 3.11, from the pytorch/pytorch image.
 #     Override with BASE=pytorch/pytorch:<tag> docker/start.sh.
 #   - Runs as user `minkocc` with the host's UID/GID, so work_dirs/, targets and __pycache__ written into the
 #     bind-mounted repo belong to you, not root.
-#   - minkocc is installed editable from /workspace/minkocc with the data, pseudo, logging and dev extras. The run-time
-#     bind mount supplies the code, so code changes need no rebuild; pyproject.toml changes do.
+#   - The image holds the dependencies (data, pseudo, logging and dev extras) and no copy of the code. minkocc is
+#     installed editable at /workspace/minkocc, where docker/start.sh bind-mounts the repository: code changes need
+#     no rebuild and the container cannot run an old copy. pyproject.toml changes need a rebuild.
+#   - Without that mount `import minkocc` fails. With the code mounted at another path, set PYTHONPATH to it.
 #   - No compiled extensions: the sparse convolutions are plain PyTorch.
 ARG BASE=pytorch/pytorch:2.7.0-cuda12.8-cudnn9-runtime
 FROM ${BASE}
+
+LABEL org.opencontainers.image.title="minkocc" \
+      org.opencontainers.image.description="MinkOcc-Zero dev/training environment: dependencies only, the code is bind-mounted" \
+      org.opencontainers.image.source="https://github.com/venti-sam/MinkOcc"
 
 ENV DEBIAN_FRONTEND=noninteractive
 # libgl1/libglib2.0-0: nuscenes-devkit pulls in the non-headless opencv-python.
@@ -33,12 +39,16 @@ RUN set -eux; \
     chown -R "${HOST_UID}:${HOST_GID}" /workspace /home/minkocc
 
 WORKDIR /workspace/minkocc
-# Dependencies into the image's Python, keyed on pyproject.toml. The editable install points at
-# /workspace/minkocc/minkocc, which the bind mount replaces at run time.
+# Dependencies into the image's Python, keyed on pyproject.toml. The package is mounted for this step only: pip needs
+# it to set up the editable install, and importing every module fails the build if a dependency or a subpackage is
+# missing. The last line removes the empty mount point, which would otherwise import as an empty package.
 COPY pyproject.toml README.md LICENSE ./
-COPY minkocc ./minkocc
-RUN pip install --no-cache-dir -e ".[data,pseudo,logging,dev]" \
-    && python -c "import minkocc, torch, torchvision, nuscenes, transformers; print('torch', torch.__version__)"
+RUN --mount=type=bind,source=minkocc,target=/workspace/minkocc/minkocc \
+    pip install --no-cache-dir -e ".[data,pseudo,logging,dev]" \
+    && python -c "import importlib, pkgutil, minkocc, torch, nuscenes, transformers; \
+mods = [importlib.import_module(m.name) for m in pkgutil.walk_packages(minkocc.__path__, 'minkocc.')]; \
+print('minkocc', minkocc.__version__, '-', len(mods), 'modules import; torch', torch.__version__)"
+RUN rm -rf /workspace/minkocc/minkocc /workspace/minkocc/*.egg-info
 
 ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/home/minkocc/.cache/huggingface \

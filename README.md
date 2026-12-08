@@ -78,13 +78,14 @@ Python 3.10+, PyTorch 2.1+. No compiled extensions are needed.
 
 ```bash
 pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for wandb
-pytest                                 # ~1 minute on CPU
+pytest                                 # several minutes on CPU; pytest tests/test_neural_map.py runs one file
 ```
 
 ### Docker
 
-A dev/training container (PyTorch 2.7, CUDA 12.8, all extras installed; the
-repo is bind-mounted, so code changes need no rebuild):
+A dev/training container (PyTorch 2.7, CUDA 12.8, all extras installed). The
+image holds the dependencies only and the repo is bind-mounted, so the
+container always runs the code on disk and code changes need no rebuild:
 
 ```bash
 NUSCENES_DIR=/path/to/nuscenes docker/start.sh   # build the image, (re)create the container "minkocc"
@@ -97,7 +98,9 @@ docker/stop.sh                                   # stop it (join.sh starts it ag
 already a symlink into `~/data`, which is mounted at the same path. The
 container runs as your UID with all GPUs and host IPC. Hugging Face and
 torchvision downloads live in the `minkocc-cache` volume, so a rebuild keeps
-them. `WANDB_API_KEY` is passed through if it is set.
+them. `WANDB_API_KEY` is passed through if it is set. Run from a linked git
+worktree, `start.sh` creates a separate container named
+`minkocc-<worktree folder>` and leaves the main one alone.
 
 ## Data
 
