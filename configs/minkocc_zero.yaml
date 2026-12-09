@@ -60,3 +60,4 @@ train:
 eval:
   neural_map:
     enabled: true
+    variance_from: [confidence, class_prob]  # is the confidence head a better variance than the class probability?

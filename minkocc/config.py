@@ -18,6 +18,8 @@ import yaml
 
 from .constants import CAMERA_NAMES
 
+VARIANCE_SOURCES = ("confidence", "class_prob")  # eval.neural_map.variance_from
+
 # ---------------------------------------------------------------------------
 # Sections
 # ---------------------------------------------------------------------------
@@ -293,6 +295,11 @@ class NeuralMapConfig:
     stochastic: bool = True  # false: the lower variance always wins
     seed: int = 0
     # Observations of one frame.
+    # Where a kept voxel's variance comes from: "confidence" = 1 - the
+    # confidence head (the class probability if the model has none),
+    # "class_prob" = 1 - the highest class probability. Evaluation fuses once
+    # per entry; the first is the main result, the others are compared to it.
+    variance_from: list[str] = field(default_factory=lambda: ["confidence"])
     min_var: float = 0.01  # floor of the variance from the confidence head
     free_var: float = 0.2  # variance of "free" for voxels a LiDAR ray crossed
     free_stop_margin: float = 0.4  # metres before each return that stay unobserved
@@ -486,6 +493,12 @@ def _validate(cfg: Config) -> None:
     lo, hi, step = m.depth.bins
     if m.depth.enabled and not (0 < lo < hi and step > 0):
         raise ValueError("model.depth.bins must be (min > 0, max > min, step > 0)")
+    sources = cfg.eval.neural_map.variance_from
+    if not sources or len(set(sources)) < len(sources) or not set(sources) <= set(VARIANCE_SOURCES):
+        raise ValueError(
+            f"eval.neural_map.variance_from must list distinct entries of {VARIANCE_SOURCES},"
+            f" got {sources}"
+        )
 
 
 def phase_for_epoch(cfg: Config, epoch: int) -> PhaseConfig:

@@ -126,6 +126,8 @@ eval:
     valid_ratio: 1.5
     valid_abs_var: 0.04
     stochastic: true
+    variance_from: [confidence]     # a voxel's variance: 1 - confidence head, or class_prob (1 - top class
+                                    # probability); evaluation fuses once per entry and compares them
     free_var: 0.2                   # "free" where a LiDAR ray crossed a voxel
     movable_growth: 0.2             # variance per second; movable classes and free space are forgotten
     free_growth: 0.1

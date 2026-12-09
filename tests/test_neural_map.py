@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -228,6 +229,13 @@ def test_frame_observation():
     expected = 1 - logits[5].softmax(0)[CAR]
     torch.testing.assert_close(obs.var[20, 20, 5], expected)
 
+    # With a confidence head, variance_from class_prob still takes the class probability.
+    out = OccOutput(coords, logits, torch.ones(6), [], 2, None, conf)
+    obs = frame_observation(out, 1, GRID, cfg, variance="class_prob")
+    torch.testing.assert_close(obs.var[20, 20, 5], expected)
+    with pytest.raises(ValueError):
+        frame_observation(out, 1, GRID, cfg, variance="entropy")
+
 
 class HalfBlind(torch.nn.Module):
     """Predicts the ground truth, but only one half of the grid: the first
@@ -292,6 +300,24 @@ def test_evaluation_scores_the_fused_predictions(synthetic_root, tmp_path):
         assert (sem[:, :32] == FREE_LABEL).all()
         assert (d["semantics_fused"][:, :32] == CAR).any()  # remembered from the frame before
         assert d["unknown"].dtype == bool
+    assert "variance from the confidence head" in text
+    # A second variance source fuses the same predictions again.
+    both = make_test_config(
+        synthetic_root,
+        **{
+            "eval.neural_map.enabled": "true",
+            "eval.neural_map.variance_from": "[confidence, class_prob]",
+        },
+    )
+    compared = evaluate(HalfBlind(), build_val_loader(both), both, torch.device("cpu"))
+    other = compared["neural_map_class_prob"]
+    assert other["variance_from"] == "class_prob" and other["num_frames"] == 4
+    assert compared["neural_map"]["mIoU"] == fused["mIoU"]
+    assert other["geometry_IoU"] > result["geometry_IoU"] + 15
+    assert "variance from the class probability" in format_metrics(compared)
+    for bad in ("[]", "[confidence, confidence]", "[entropy]"):
+        with pytest.raises(ValueError):
+            make_test_config(synthetic_root, **{"eval.neural_map.variance_from": bad})
     # Without the map the result and the files are as before.
     plain = make_test_config(synthetic_root)
     again = evaluate(HalfBlind(), build_val_loader(plain), plain, torch.device("cpu"))

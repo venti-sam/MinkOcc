@@ -104,12 +104,33 @@ def format_metrics(result: dict) -> str:
     lines.append(f"frames: {result['num_frames']}")
     fused = result.get("neural_map")
     if fused:
-        lines += ["", "With the neural map (each scene's predictions fused over time):"]
+        source = _VARIANCE_NAMES.get(fused.get("variance_from"), "the confidence head")
+        lines += [
+            "",
+            "With the neural map (each scene's predictions fused over time,"
+            f" variance from {source}):",
+        ]
         lines.append(format_metrics(fused))
-        lines.append(f"unknown voxels (scored as free): {fused['unknown_fraction'] * 100:.1f}%")
-        for key in ("mIoU", "geometry_IoU", "RayIoU"):
-            if key in fused:
-                lines.append(
-                    f"{key}: {result[key]:.2f} -> {fused[key]:.2f} ({fused[key] - result[key]:+.2f})"
-                )
+        lines += _fused_summary(result, fused)
+    for key in sorted(k for k in result if k.startswith("neural_map_")):
+        other = result[key]
+        lines += [
+            "",
+            f"With the neural map, variance from {_VARIANCE_NAMES[other['variance_from']]}:",
+        ]
+        lines += _fused_summary(result, other)
     return "\n".join(lines)
+
+
+_VARIANCE_NAMES = {"confidence": "the confidence head", "class_prob": "the class probability"}
+
+
+def _fused_summary(single: dict, fused: dict) -> list[str]:
+    """Unknown share and the change from single-frame scores."""
+    lines = [f"unknown voxels (scored as free): {fused['unknown_fraction'] * 100:.1f}%"]
+    for key in ("mIoU", "geometry_IoU", "RayIoU"):
+        if key in fused:
+            lines.append(
+                f"{key}: {single[key]:.2f} -> {fused[key]:.2f} ({fused[key] - single[key]:+.2f})"
+            )
+    return lines

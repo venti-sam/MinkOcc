@@ -9,7 +9,8 @@ the map. Here the cells are voxels and hold a class instead of a height.
 Observation
     One frame says at most one thing about each voxel of its ego grid, with a
     variance (:func:`frame_observation`). Voxels the network kept carry its
-    class and a variance from the confidence head, ``1 - P(class is right)``.
+    class and a variance from the confidence head, ``1 - P(class is right)``,
+    or, with ``variance="class_prob"``, from the highest class probability.
     Voxels a LiDAR ray of the frame crossed, and that the network did not
     call occupied, are *free* with a fixed variance. That variance is large
     on purpose: a ray can cross a voxel and still graze a surface inside it
@@ -62,7 +63,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .config import NeuralMapConfig
+from .config import VARIANCE_SOURCES, NeuralMapConfig
 from .constants import FREE_LABEL, IGNORE_LABEL, OCC3D_CLASSES
 from .geometry import GridSpec
 from .label_lifting import MOVABLE_CLASSES
@@ -86,17 +87,24 @@ def frame_observation(
     cfg: NeuralMapConfig,
     points: torch.Tensor | None = None,
     origin: torch.Tensor | None = None,
+    variance: str = "confidence",
 ) -> Observation:
     """The observation of sample ``index`` of a model output.
 
     Args:
         out: :class:`minkocc.models.OccOutput`.
+        variance: where the variance of a kept voxel comes from, ``1 - p``:
+            ``"confidence"``, p from the confidence head (the class
+            probability if the model has none); ``"class_prob"``, p the
+            highest class probability.
         points: (P, 3+) LiDAR points of the frame in the grid frame; a fifth
             column is the time lag of extra sweeps, which are not ray-cast
             (their rays did not start at ``origin``).
         origin: (3,) LiDAR position in the grid frame. Without points and
             origin, free space is observed only where the network says so.
     """
+    if variance not in VARIANCE_SOURCES:
+        raise ValueError(f"variance must be one of {VARIANCE_SOURCES}, got {variance!r}")
     device = out.logits.device
     label = torch.full(grid.shape, UNKNOWN, dtype=torch.uint8, device=device)
     var = torch.full(grid.shape, cfg.init_var, dtype=torch.float32, device=device)
@@ -106,9 +114,9 @@ def frame_observation(
     i, j, k = c[sel, 1:].unbind(dim=1)
     logits = out.logits[sel].float()
     cls = logits.argmax(dim=1)
-    if out.conf_logits is not None:
+    if variance == "confidence" and out.conf_logits is not None:
         right = out.conf_logits[sel].float().sigmoid()
-    else:  # no confidence head: the class probability, which is less calibrated
+    else:  # the class probability, which is less calibrated (it is not trained to be right)
         right = logits.softmax(dim=1).amax(dim=1)
     v = (cfg.init_var * (1.0 - right)).clamp(cfg.min_var, cfg.init_var)
 
@@ -330,8 +338,10 @@ class NeuralMap:
 class SequenceFusion:
     """Runs a :class:`NeuralMap` over frames in time order, afresh for each scene."""
 
-    def __init__(self, grid: GridSpec, cfg: NeuralMapConfig, device="cpu"):
-        self.grid, self.cfg = grid, cfg
+    def __init__(
+        self, grid: GridSpec, cfg: NeuralMapConfig, device="cpu", variance: str = "confidence"
+    ):
+        self.grid, self.cfg, self.variance = grid, cfg, variance
         self.map = NeuralMap(grid, cfg, device)
         self.scene: str | None = None
 
@@ -350,7 +360,13 @@ class SequenceFusion:
                 self.map.reset()
             self.scene = scene
             obs = frame_observation(
-                out, b, self.grid, self.cfg, batch["points"][b], batch["lidar_origin"][b]
+                out,
+                b,
+                self.grid,
+                self.cfg,
+                batch["points"][b],
+                batch["lidar_origin"][b],
+                self.variance,
             )
             label, _ = self.map.update(obs, batch["global_from_grid"][b], time)
             unknown.append(label == UNKNOWN)

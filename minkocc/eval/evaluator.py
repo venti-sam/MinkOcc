@@ -9,6 +9,7 @@ single-frame ones, on the same frames.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -100,7 +101,10 @@ def evaluate(
     entry: the same metrics for the predictions fused over each scene, and
     ``unknown_fraction``, the share of scored voxels the fused map knows
     nothing about (they count as free). The loader must then yield each
-    scene's frames in time order, as :func:`build_val_loader` does.
+    scene's frames in time order, as :func:`build_val_loader` does. The map
+    takes its variances from the first entry of
+    ``eval.neural_map.variance_from``; each further entry fuses the same
+    predictions again and is reported as ``"neural_map_<entry>"``.
 
     ``save_dir`` writes each prediction to ``{save_dir}/{token}.npz`` (key
     ``semantics``, uint8 (X, Y, Z), ego frame) for external tools; with the
@@ -113,11 +117,14 @@ def evaluate(
     infos = _infos(loader.dataset)
     origins = RayOrigins(infos) if cfg.eval.rayiou else None
     single = _Scores(cfg, net.grid, cfg.eval.rayiou)
-    fusion, fused_scores = None, None
-    unknown_count = torch.zeros(2, dtype=torch.float64, device=device)  # unknown, scored voxels
+    fusions: dict[str, _Fused] = {}
     if cfg.eval.neural_map.enabled:
-        fusion = SequenceFusion(net.grid, cfg.eval.neural_map, device)
-        fused_scores = _Scores(cfg, net.grid, cfg.eval.rayiou)
+        for source in cfg.eval.neural_map.variance_from:
+            fusions[source] = _Fused(
+                SequenceFusion(net.grid, cfg.eval.neural_map, device, source),
+                _Scores(cfg, net.grid, cfg.eval.rayiou),
+                torch.zeros(2, dtype=torch.float64, device=device),  # unknown, scored voxels
+            )
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
     for batch in loader:
@@ -132,29 +139,40 @@ def evaluate(
         )
         single.update(pred, batch, ray_origins)
         arrays = {"semantics": pred.cpu().numpy()}
-        if fusion is not None:
-            fused, unknown = fusion.step(out, batch)
-            fused_scores.update(fused, batch, ray_origins)
+        if fusions:
             scored = batch["occ3d_mask_camera"].bool()
             if not cfg.eval.use_camera_mask:
                 scored = torch.ones_like(scored)
-            unknown_count += torch.stack([(unknown & scored).sum(), scored.sum()]).double()
-            arrays["semantics_fused"] = fused.cpu().numpy()
-            arrays["unknown"] = unknown.cpu().numpy()
+        for n, f in enumerate(fusions.values()):
+            fused, unknown = f.fusion.step(out, batch)
+            f.scores.update(fused, batch, ray_origins)
+            f.unknown += torch.stack([(unknown & scored).sum(), scored.sum()]).double()
+            if n == 0:
+                arrays["semantics_fused"] = fused.cpu().numpy()
+                arrays["unknown"] = unknown.cpu().numpy()
         if save_dir:
             for b, token in enumerate(batch["token"]):
                 np.savez_compressed(
                     os.path.join(save_dir, f"{token}.npz"), **{k: v[b] for k, v in arrays.items()}
                 )
     result = single.compute(device, info)
-    if fused_scores is not None:
-        result["neural_map"] = fused_scores.compute(device, info)
-        unknown_count = all_reduce_sum(unknown_count, info)
-        result["neural_map"]["unknown_fraction"] = float(
-            unknown_count[0] / unknown_count[1].clamp(min=1)
-        )
+    for n, (source, f) in enumerate(fusions.items()):
+        fused = f.scores.compute(device, info)
+        unknown = all_reduce_sum(f.unknown, info)
+        fused["unknown_fraction"] = float(unknown[0] / unknown[1].clamp(min=1))
+        fused["variance_from"] = source
+        result["neural_map" if n == 0 else f"neural_map_{source}"] = fused
     net.train(was_training)
     return result
+
+
+@dataclass
+class _Fused:
+    """One fusion of the predictions over each scene, and its scores."""
+
+    fusion: SequenceFusion
+    scores: _Scores
+    unknown: torch.Tensor  # (2,) float64: unknown voxels, scored voxels
 
 
 def _infos(dataset) -> list[dict]:

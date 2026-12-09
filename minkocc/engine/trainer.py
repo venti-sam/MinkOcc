@@ -448,8 +448,10 @@ class Trainer:
         flat = {"epoch": self.epoch, "step": self.step}
         flat.update({f"val/{k}": v for k, v in result.items() if isinstance(v, float)})
         flat.update({f"val/IoU/{k}": v for k, v in result["per_class_IoU"].items()})
-        fused = result.get("neural_map", {})
-        flat.update({f"val/map/{k}": v for k, v in fused.items() if isinstance(v, float)})
+        for key, fused in result.items():  # neural_map -> val/map, neural_map_x -> val/map_x
+            if key.startswith("neural_map"):
+                prefix = "val/map" + key[len("neural_map") :]
+                flat.update({f"{prefix}/{k}": v for k, v in fused.items() if isinstance(v, float)})
         self._log(flat)
         return result
 

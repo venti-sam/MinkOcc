@@ -235,7 +235,7 @@ What a frame observes:
 
 | Voxel | Observation | Variance |
 |:--|:--|:--|
-| kept by the network | its class (or free) | `1 - P(class is right)` |
+| kept by the network | its class (or free) | `1 - P(class is right)` (see "Which variance" below) |
 | crossed by a LiDAR ray of the frame, not called occupied, no return inside | free | `free_var` (0.2) |
 | anything else | nothing | |
 
@@ -256,6 +256,16 @@ Evaluation with the map processes each scene's frames in time order and
 starts afresh per scene (with several GPUs, whole scenes per process). The
 cost is 9 ms per frame. `eval.neural_map.stochastic=false` makes the lower
 variance always win.
+
+**Which variance.** `eval.neural_map.variance_from` lists where a kept
+voxel's variance comes from: `confidence` (`1 - ` the confidence head; the
+class probability if the model has none) or `class_prob` (`1 - ` the highest
+class probability, untrained for this, as AME-2's released model gets its
+variance from its own output probabilities). Evaluation fuses once per entry
+on the same predictions, so one run answers whether the confidence head is
+worth having. The first entry is the main result (`val/map/...`); each other
+one is printed as a summary and logged as `val/map_<entry>/...`.
+`minkocc_zero` lists both, at 9 ms per frame more.
 
 ## Depth
 
@@ -414,7 +424,8 @@ ratio 0.9 and no split file. The new configs follow the paper instead.
   the benchmark shows the cost and that the decoder can now reach every
   voxel. Neither shows accuracy.
 * Whether the neural map improves the scores on real scenes, and whether the
-  confidence head is calibrated enough to serve as a variance. Its constants
+  confidence head is calibrated enough to serve as a variance (evaluation
+  of `minkocc_zero` compares it with the class probability). Its constants
   are AME-2's or guesses (`free_var`, the growth rates), all untuned. The
   tests cover the fusion rule, world alignment under rotation, scrolling,
   forgetting and the scene-ordered evaluation on synthetic frames.
