@@ -109,6 +109,18 @@ class DecoderOutput:
     levels: list[DecoderLevel]
 
 
+def _highest(keep: torch.Tensor, logits: torch.Tensor, limit: int) -> torch.Tensor:
+    """``keep`` cut down to its ``limit`` highest logits (unchanged if it has fewer)."""
+    if limit <= 0:
+        return torch.zeros_like(keep)
+    if int(keep.sum()) <= limit:
+        return keep
+    top = logits.detach().float().masked_fill(~keep, float("-inf")).topk(limit).indices
+    out = torch.zeros_like(keep)
+    out[top] = True
+    return out
+
+
 class GenerativeDecoder(nn.Module):
     """Args:
     fusers: optional {stride: module} applied to that level's voxels (with the
@@ -144,6 +156,7 @@ class GenerativeDecoder(nn.Module):
         self.final = _up_block(in_channels[0], cfg.out_channels, 2)
         self.final_cls = SparseLinear(cfg.out_channels, 1)
         self.out_channels = cfg.out_channels
+        self.max_train_voxels = cfg.max_train_voxels
 
     @staticmethod
     def _prune(
@@ -156,6 +169,20 @@ class GenerativeDecoder(nn.Module):
         if fallback is not None and bool(fallback.any()):
             return x.prune(fallback)
         return x
+
+    def _limit(self, x: SparseTensor) -> int:
+        """Most voxels training keeps at this level, or 0 for no limit.
+
+        Before the occupancy classifiers have learned, the sign of their logits
+        is a coin toss, and every voxel that passes grows children at the next
+        level. An unlucky initialisation kept several times the scene's voxels
+        in the first steps and ran a 16 GB GPU out of memory. The limit is far
+        above what a trained model keeps, so it only cuts such a start. Surfaces
+        thin out with the square of the stride, hence the scaling.
+        """
+        if not self.training or self.max_train_voxels <= 0:
+            return 0
+        return max(self.max_train_voxels * x.batch_size // x.stride**2, 1)
 
     def forward(
         self,
@@ -179,13 +206,25 @@ class GenerativeDecoder(nn.Module):
                 logits = logits + self.bottleneck.empty_logit.to(logits.dtype) * empty
             levels.append(DecoderLevel(out.coords, out.stride, logits))
             keep = logits.detach() > 0
+            limit = self._limit(out)
             if self.training and keep_fn is not None:
-                keep = keep | keep_fn(out.coords, out.stride)
+                # The target voxels always stay; the limit cuts the others.
+                target = keep_fn(out.coords, out.stride)
+                if limit:
+                    keep = _highest(keep & ~target, logits, limit - int(target.sum()))
+                keep = keep | target
+            elif limit:
+                keep = _highest(keep, logits, limit)
             out = self._prune(out, keep, None if empty is None else ~empty)
         out = self.final(out)
         logits = self.final_cls(out).feats[:, 0]
         levels.append(DecoderLevel(out.coords, out.stride, logits))
         keep = logits.detach() > 0
-        if bool(keep.any()):
+        if not bool(keep.any()):
+            keep = torch.ones_like(keep)  # nothing passes (early in training): keep everything
+        limit = self._limit(out)
+        if limit:
+            keep = _highest(keep, logits, limit)
+        if not bool(keep.all()):
             out, logits = out.prune(keep), logits[keep]
         return DecoderOutput(out, logits, levels)

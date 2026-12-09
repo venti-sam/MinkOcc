@@ -7,7 +7,7 @@ from minkocc.constants import FREE_LABEL, IGNORE_LABEL
 from minkocc.data import NuScenesOccDataset, collate
 from minkocc.losses import Objective
 from minkocc.models import EMATeacher, MinkOcc
-from minkocc.targets import build_targets
+from minkocc.targets import PooledOccupancy, build_targets, pool_grid
 
 from .conftest import GRID, make_test_config
 
@@ -57,6 +57,38 @@ def test_forward_backward_all_losses(synthetic_root):
         model.head,
     ):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
+
+
+def test_training_caps_the_voxels_an_untrained_decoder_keeps(synthetic_root):
+    """An unlucky initialisation keeps nearly every voxel. Training bounds that
+    (memory), keeps the target voxels first, and inference is left alone."""
+    over = {"model.decoder.max_train_voxels": 0}
+    cfg, model, batch = _setup(synthetic_root, **over)
+    for cls in [*model.decoder.cls, model.decoder.final_cls]:  # the unlucky draw: all occupied
+        torch.nn.init.constant_(cls.weight, 0.0)
+        torch.nn.init.constant_(cls.bias, 1.0)
+    targets = build_targets(batch, PhaseConfig(occ3d=True), cfg.data.ignore_unobserved)
+    # Per frame, at full resolution. At stride 2 the room is a quarter of it,
+    # which is half of the target voxels there (the batch has 2 frames).
+    cap = int(pool_grid(targets.occupied, 2).sum())
+    model.train()
+    unbounded = model(batch, occupied_target=targets.occupied)
+    assert len(unbounded.coords) > 2 * cap
+
+    model.decoder.max_train_voxels = cap
+    out = model(batch, occupied_target=targets.occupied)
+    assert len(out.coords) == 2 * cap
+    # The target voxels all stay, beyond the room, and nothing else does.
+    level = out.levels[-2]
+    target = PooledOccupancy(targets.occupied)(level.coords, level.stride)
+    assert int(target.sum()) == cap
+    children = {tuple(c) for c in out.levels[-1].coords.tolist()}
+    parents = {(b, x // 2 * 2, y // 2 * 2, z // 2 * 2) for b, x, y, z in children}
+    assert parents == {tuple(c) for c in level.coords[target].tolist()}
+
+    model.eval()
+    with torch.no_grad():
+        assert len(model(batch).coords) == len(unbounded.coords)
 
 
 def test_render_loss_alone_reaches_the_semantic_head(synthetic_root):

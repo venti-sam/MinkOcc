@@ -154,6 +154,7 @@ def make_test_config(root, **overrides):
         "data.num_workers=0",
         f"grid.range_min=[{GRID.range_min[0]}, {GRID.range_min[1]}, {GRID.range_min[2]}]",
         f"grid.shape=[{GRID.shape[0]}, {GRID.shape[1]}, {GRID.shape[2]}]",
+        "model.image.backbone=resnet",
         "model.image.depth=18",
         "model.image.pretrained=''",
         "model.image.fpn_channels=16",

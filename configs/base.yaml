@@ -34,8 +34,10 @@ model:
   num_classes: 18
   sparse_backend: torch
   image:
-    depth: 50
-    pretrained: torchvision         # ImageNet ResNet-50 (the legacy resnet50-19c8e357.pth)
+    backbone: timm                  # any timm model (name); "resnet" = torchvision ResNet-`depth` (ablations/resnet50.yaml)
+    name: vit_base_patch16_dinov3.lvd1689m   # DINOv3 ViT-B/16, self-supervised. vit_small_patch16_dinov3.lvd1689m: 25% faster, -2 GB
+    pretrained: default             # the published weights (downloaded once); a checkpoint path; "" = random init
+    frozen: false                   # true: the pretrained weights stay fixed, only the pyramid and FPN train
     fpn_channels: 128
     checkpointing: true
   voxel:
@@ -66,6 +68,7 @@ model:
     out_channels: 18
     upsample_kernels: [4, 4, 2]
     head_hidden: 36
+    max_train_voxels: 120000        # per frame, training only: bounds memory before the decoder has learned to prune
   bottleneck:
     type: transformer               # every cell of one decoder level is a token; "none" = sparse convolutions only
     stride: 8                       # 25 x 25 x 2 = 1250 tokens on the Occ3D grid
@@ -104,11 +107,12 @@ train:
   epochs: 30
   optimizer: adam                   # paper: Adam, lr 1e-4, cosine
   lr: 1.0e-4
+  backbone_lr_mult: 0.1             # the pretrained image backbone trains at lr x this
   weight_decay: 0.0
   warmup_iters: 200
   warmup_ratio: 0.1
   min_lr_ratio: 1.0e-3
-  amp: false
+  amp: true                         # mixed precision: without it the ViT makes a training step 2.2x slower
   log_interval: 50
   eval_interval: 5
 

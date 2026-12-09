@@ -61,6 +61,68 @@ schedule (linear warm-up, then cosine) runs over all phases.
   voxels per frame and beta = 0.999. The paper does not say how `n_c` was
   scaled.
 
+## Image backbone
+
+`model.image.backbone: timm` takes any [timm](https://github.com/huggingface/pytorch-image-models)
+model, named by `model.image.name`. The default is the DINOv3 ViT-B/16
+(`vit_base_patch16_dinov3.lvd1689m`, 86M parameters, self-supervised on 1.7
+billion web images). `backbone: resnet` is the paper's ImageNet ResNet-50
+(`configs/ablations/resnet50.yaml`).
+
+Why DINOv3. The camera branch is where the classes come from, and DINOv3
+has the best dense features of the current general-purpose backbones:
+
+* With a linear probe on frozen features (DINOv3 paper, tables 14 and 15,
+  ADE20k mIoU): ViT-S 47.0, ViT-B 51.8, ViT-L 54.9. Its distilled ConvNeXts
+  are weaker for their size: Tiny 42.7, Small 44.8, Base 46.3.
+* Inside an occupancy model (SparseOcc on nuScenes, RayIoU, from the
+  backbone comparison in arXiv 2609.04348): DINOv3 ViT-S 36.7, ViT-B 38.8,
+  ViT-L 41.0, against DINOv2 35.9 / 37.1 / 39.0 and ImageNet-22k Swin-B 37.6.
+  That table has no ResNet-50 row.
+* It is self-supervised, so the "no human labels" claim also covers the
+  image features. The ResNet-50 was trained on ImageNet labels.
+
+None of this was measured in this code: `ablations/resnet50.yaml` is the
+comparison to run.
+
+A hierarchical network (ConvNeXt, Swin) gives its four stages. A plain ViT
+has one resolution, so four blocks spread over its depth (3, 6, 9 and 12 of
+ViT-B) are resampled to strides 4 to 32, shallow blocks to the fine levels
+as in DPT, with the widths of ViTDet's simple feature pyramid; the FPN
+follows as before. The ViT must have patch size 16 (the DINOv3 ViTs do; the
+DINOv2 ones are patch 14 and are refused).
+
+| Key | Effect |
+|:--|:--|
+| `model.image.name` | `vit_small_patch16_dinov3.lvd1689m` (22M) costs what the ResNet-50 does. `vit_large_patch16_dinov3.lvd1689m` (300M) was measured frozen only: 433 ms per step |
+| `model.image.frozen` | the pretrained weights stay fixed; the pyramid and FPN still train. A third faster and 1.7 GiB less |
+| `train.backbone_lr_mult` | learning rate of the pretrained weights relative to `train.lr`: 0.1 by default, 1.0 for the ResNet as in the paper |
+| `model.image.pretrained` | `default` downloads the published weights once (343 MB for ViT-B, from the timm repository on Hugging Face); a checkpoint path; `''` for random weights |
+
+The weights are under the DINOv3 License, a licence of Meta's own: free to
+use and modify, redistribution under the same terms, no military or weapons
+use. Read it before any use beyond research. DINOv2 is Apache-2.0 but patch
+14.
+
+Cost on an RTX 5080 is in the README table. Without mixed precision the
+ViT-B makes a training step 2.2 times slower, so `train.amp` is on by
+default. On two real scenes its losses followed the full-precision run and
+stayed finite; a full run has not confirmed it.
+
+**Memory at the start of training.** Before the decoder's occupancy
+classifiers have learned, the sign of their logits is a coin toss, and every
+voxel that passes grows children at the next level. With one random
+initialisation the decoder kept about twice the scene's voxels in the first
+steps, and with another enough to run a 16 GB GPU out of memory at step 0.
+`model.decoder.max_train_voxels` (120,000 per frame at full resolution, a
+quarter of that per level up) bounds it: the target voxels stay, then the
+highest logits. After 80 steps on the two scenes the model kept 80-96
+thousand, so the limit only cuts such a start, and inference is not limited.
+Starting the classifiers at "empty" instead (the focal-loss prior) does not
+work here: Adam moves a bias by about the learning rate per step, so the
+classifiers stay stuck. After 40 steps the occupancy loss was four times
+that of the default start, and the teacher phase ran out of memory.
+
 ## Camera-LiDAR fusion
 
 `model.fusion.type: deformable` (default) replaces the paper's per-point
@@ -91,9 +153,9 @@ camera's sample is added a second time, weighted by `p_surface`, and both
 probabilities are features. The network can then ignore occluded views and
 use "a camera sees a surface here" as a geometry cue.
 
-Cost on an RTX 5080 (`scripts/benchmark.py`, batch 2, fp32): about 420-435 ms
-per training step against 315 ms with the per-point fusion, +2 GiB, and
-+13 ms per inference frame. `model.fusion.type: point` with
+Cost on an RTX 5080 (`scripts/benchmark.py`, batch 2): about 485 ms per
+training step against 380 ms with the per-point fusion, +2 GiB, and +11 ms
+per inference frame. `model.fusion.type: point` with
 `model.depth.enabled: false` restores the paper's fusion
 (`configs/ablations/point_fusion.yaml`).
 
@@ -122,8 +184,8 @@ bottleneck drops the voxels the decoder grew outside the grid.
 
 On the benchmark scene the sparse-convolutional decoder can reach 73% of the
 occupied voxels even with perfect pruning; with the bottleneck it reaches
-all of them. The cost is about +60 ms and +1.2 GiB per batch-2 training step
-and a few ms per inference frame.
+all of them. The cost is about +45 ms and +0.9 GiB per batch-2 training step
+and 10 ms per inference frame.
 
 ## Confidence and the neural map
 
@@ -143,6 +205,31 @@ the network only has to say how sure it is.
   otherwise it replaces the stored cell with probability
   `(1 / R_eff) / (1 / R_eff + 1 / P)`. Nothing is averaged, so classes do
   not blur into their neighbours.
+
+**What is trained and what is not.** AME-2's mapping has a trained half and
+a fixed half, and so does this one.
+
+| Part | AME-2 | Here |
+|:--|:--|:--|
+| Per-frame network, trained by backpropagation | a small CNN giving a height and a log-variance per cell (the released lidar model has about 35 thousand parameters) | MinkOcc itself, with the confidence head as the variance |
+| Trained against | exact terrain heights ray-traced from the simulator's meshes, then frozen | the zero-label targets, which are built from the whole scene |
+| Fusion over time | fixed rule, no weights, no gradients | the same rule |
+| Trained on the fused map | the walking policy, with the map randomised (drift, corrupted cells, some clean maps) | nothing |
+
+So the network is trained to say, from one frame, what the whole scene
+shows and how sure it is, as AME-2's is; only the fusion has no gradient,
+as in AME-2. Two things differ. The targets are pseudo-labels and not ground
+truth, so the confidence can be sure of a wrong vote. And nothing learns
+from the fused map, so the map can only choose between answers that single
+frames gave. Feeding the map back to the network as an input, trained
+against the same targets with AME-2's map randomisation, would be the
+counterpart of its policy training and is not built.
+
+The paper is the source for how AME-2's network is trained (a beta-NLL loss,
+Sec. V-B). Its public code ([ame2_minimal](https://github.com/leggedrobotics/ame2_minimal),
+GPL-3.0, nothing copied from it) ships the frozen model, the fusion and the
+policy training; the mapping network's training code was not released as of
+December 2026. `valid_ratio` follows the paper (1.5); that code uses 1.25.
 
 What a frame observes:
 
@@ -231,6 +318,8 @@ Each row changes one thing from `minkocc_zero.yaml`:
 
 | Question | Run |
 |:--|:--|
+| Does the DINOv3 ViT-B beat the paper's ResNet-50? | `configs/ablations/resnet50.yaml` |
+| Fine-tune the image backbone or freeze it? | `model.image.frozen=true` |
 | Does attention among voxels help? | `configs/ablations/sparse_conv.yaml` |
 | Does the deformable fusion and depth head beat per-point fusion? | `configs/ablations/point_fusion.yaml` |
 | Do more input sweeps help, or smear movers? | `configs/ablations/sweeps5.yaml` |
@@ -280,14 +369,16 @@ momentum 0.999, threshold 0.7, non-free classes only.
 
 `labelled/semi10.yaml` and the configs built on it use the full model (the
 base defaults). `labelled/semi10_paper.yaml` keeps the paper's architecture:
-per-point fusion, no depth head, no attention among voxels, no confidence
-head. To separate the effect of the training fixes from the effect of the
+ResNet-50 at the full learning rate, per-point fusion, no depth head, no
+attention among voxels, no confidence head, no mixed precision. To separate
+the effect of the training fixes from the effect of the
 new architecture, run the reference protocol with the paper's architecture
 too:
 
 ```bash
 minkocc-train configs/labelled/semi10.yaml model.fusion.type=point model.depth.enabled=false \
     model.bottleneck.type=none model.window_attention.strides=[] model.confidence=false \
+    model.image.backbone=resnet train.backbone_lr_mult=1.0 \
     train.work_dir=work_dirs/minkocc_semi10_paper_arch
 ```
 
@@ -314,6 +405,9 @@ ratio 0.9 and no split file. The new configs follow the paper instead.
 * No training run on real nuScenes data. There is no accuracy number for
   this code, zero-label or otherwise, and the paper's numbers have not been
   reproduced with it.
+* Whether the DINOv3 backbone gives better occupancy than the ResNet-50 in
+  this model. The evidence is from other models; here only its cost and
+  memory are measured, with random weights.
 * Whether the transformer bottleneck and window attention train better than
   the sparse-convolutional decoder. The tests show that they start as the
   identity, that attention reaches where it should and that gradients flow;

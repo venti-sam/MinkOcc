@@ -83,8 +83,12 @@ class DataConfig:
 
 @dataclass
 class ImageEncoderConfig:
-    depth: int = 50
-    pretrained: str = "torchvision"  # "torchvision", a .pth path, or "" for random init
+    backbone: str = "timm"  # "timm" (any timm model: name) or "resnet" (torchvision: depth)
+    name: str = "vit_base_patch16_dinov3.lvd1689m"  # timm model; a ViT must have patch size 16
+    depth: int = 50  # ResNet depth
+    # "default": the published weights (timm / torchvision); a checkpoint path; "" for random init
+    pretrained: str = "default"
+    frozen: bool = False  # keep the pretrained weights fixed; the pyramid and FPN still train
     fpn_channels: int = 128
     frozen_bn: bool = True
     checkpointing: bool = True
@@ -146,6 +150,11 @@ class DecoderConfig:
     out_channels: int = 18
     upsample_kernels: tuple[int, ...] = (4, 4, 2)  # deepest first
     head_hidden: int = 36
+    # Training keeps at most this many voxels per frame at full resolution, and
+    # 1/stride^2 of it at a coarser level: the highest occupancy logits, target
+    # voxels first. It bounds memory when an untrained decoder keeps nearly
+    # everything; a trained one keeps about half as many. 0: no limit.
+    max_train_voxels: int = 120000
 
 
 @dataclass
@@ -255,6 +264,7 @@ class TrainConfig:
     epochs: int = 30
     optimizer: str = "adam"  # "adam" or "adamw"
     lr: float = 1e-4
+    backbone_lr_mult: float = 1.0  # learning rate of the pretrained image backbone, relative to lr
     weight_decay: float = 0.0
     warmup_iters: int = 200
     warmup_ratio: float = 0.1

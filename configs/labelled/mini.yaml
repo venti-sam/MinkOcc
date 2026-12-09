@@ -12,6 +12,7 @@ data:
 
 model:
   image:
+    backbone: resnet
     depth: 18
     fpn_channels: 64
 

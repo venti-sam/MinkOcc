@@ -56,6 +56,21 @@ def setup_logging(work_dir: str | None, is_main: bool) -> None:
     root.propagate = False
 
 
+def param_groups(model: torch.nn.Module, backbone_lr_mult: float) -> list[dict]:
+    """The trainable parameters: one group, or two when the pretrained image
+    backbone has a learning rate of its own (``lr_scale`` times the schedule's)."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    encoder = getattr(getattr(model, "module", model), "image_encoder", None)
+    if encoder is None or backbone_lr_mult == 1.0:
+        return [{"params": params}]
+    backbone = {id(p) for p in encoder.backbone_parameters()}
+    slow = [p for p in params if id(p) in backbone]
+    if not slow:
+        return [{"params": params}]
+    fast = [p for p in params if id(p) not in backbone]
+    return [{"params": fast}, {"params": slow, "lr_scale": backbone_lr_mult}]
+
+
 class WarmupCosine:
     """Linear warm-up from ``warmup_ratio * lr``, then cosine decay to ``min_lr_ratio * lr``."""
 
@@ -159,9 +174,10 @@ class Trainer:
                 find_unused_parameters=tcfg.find_unused_parameters,
             )
         self.model = model
-        params = [p for p in model.parameters() if p.requires_grad]
         opt_cls = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[tcfg.optimizer]
-        self.optimizer = opt_cls(params, lr=tcfg.lr, weight_decay=tcfg.weight_decay)
+        self.optimizer = opt_cls(
+            param_groups(model, tcfg.backbone_lr_mult), lr=tcfg.lr, weight_decay=tcfg.weight_decay
+        )
         self.schedule = WarmupCosine(
             tcfg.lr,
             tcfg.epochs * self.iters_per_epoch,
@@ -329,8 +345,9 @@ class Trainer:
     def train_step(self, batch: dict, phase: PhaseConfig) -> dict[str, float]:
         cfg = self.cfg
         batch = move_to_device(batch, self.device)
+        lr = self.schedule(self.step)
         for group in self.optimizer.param_groups:
-            group["lr"] = self.schedule(self.step)
+            group["lr"] = lr * group.get("lr_scale", 1.0)
         targets = build_targets(batch, phase, cfg.data.ignore_unobserved)
         pseudo = None
         if phase.teacher and self.teacher is not None and (~targets.has_occ3d_semantics).any():

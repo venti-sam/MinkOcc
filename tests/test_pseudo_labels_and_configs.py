@@ -91,6 +91,16 @@ def test_paper_config_matches_paper_settings():
     assert cfg.model.backbone.se_reduction > 0
     assert cfg.model.fusion.type == "point" and not cfg.model.depth.enabled
     assert cfg.model.bottleneck.type == "none" and not cfg.model.window_attention.strides
+    assert cfg.model.image.backbone == "resnet" and cfg.model.image.depth == 50
+    assert cfg.train.backbone_lr_mult == 1.0
+
+
+def test_image_backbone_of_the_main_config_and_its_ablation():
+    main = load_config(os.path.join(CONFIG_DIR, "minkocc_zero.yaml"))
+    assert main.model.image.backbone == "timm" and "dinov3" in main.model.image.name
+    assert main.train.backbone_lr_mult < 1.0 and main.train.amp
+    resnet = load_config(os.path.join(CONFIG_DIR, "ablations", "resnet50.yaml"))
+    assert resnet.model.image.backbone == "resnet" and resnet.train.backbone_lr_mult == 1.0
 
 
 def test_config_overrides_and_errors():

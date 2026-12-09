@@ -80,6 +80,11 @@ instance tokens, which the LiDAR accumulation needs. Info files from the
 first release are not compatible: their camera matrices were the source of
 gap #1.
 
+The script stops if keyframe files are missing. With a partial download, pass
+`--skip-missing`: it leaves out every scene that has a missing LiDAR or camera
+keyframe and says how many. The steps below skip what already exists, so
+rerun the script and then the same commands when the rest has arrived.
+
 ## 2. Labelled / unlabelled split
 
 Only for the `labelled/` configs; `minkocc_zero` has no labelled frames and
@@ -181,7 +186,16 @@ Grounding-DINO (`IDEA-Research/grounding-dino-base`) and SAM
 except "others", plus the sky (`minkocc/data/pseudo_labels.py`). Where masks
 overlap, the highest detection score wins, and that score is stored as the
 pixel confidence. Labels are written in Occ3D ids at 1/4 resolution (225x400,
-about 30 KB per image). A `meta.json` records prompts, models and thresholds.
+about 8 KB per image). A `meta.json` records prompts, models, thresholds and
+the precision.
+
+Measured on an RTX 5080: 0.6 s per image, so about 28 hours for the 168,780
+training images. Both models run in half precision, and Grounding-DINO's image
+features are shared by the five prompt groups of an image. `--fp32` runs at
+full precision and takes 3 times as long. Half precision moves the detection
+scores by 0.003 on average with no bias, so about 1% of the detections land on
+the other side of the box threshold; the targets built from two scenes with
+either setting had the same statistics.
 
 To reuse the first release's labels (18-class Grounded-SAM space, full
 resolution):

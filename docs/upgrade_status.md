@@ -88,7 +88,8 @@ Other bugs found and fixed along the way:
 * **The label-using references** (`configs/labelled/`) have not been re-run
   either; the paper's 10% number is the comparison point for zero-label.
 * **Speed of the default sparse backend.** On an RTX 5080 with a synthetic
-  full-size scene: 420-435 ms per batch-2 training step in fp32 (340 ms with
-  AMP) and about 105 ms per inference frame, mostly in the sparse network.
+  full-size scene and the DINOv3 ViT-B/16: 486 ms per batch-2 training step
+  with mixed precision (352 ms with the ResNet-50) and about 119 ms per
+  inference frame, mostly in the sparse network.
   An spconv or MinkowskiEngine adapter can be plugged in through
   `minkocc.sparse.register_backend`.
