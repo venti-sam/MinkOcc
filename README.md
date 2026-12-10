@@ -81,7 +81,7 @@ docs/                  conventions, data preparation, training notes
 Python 3.10+, PyTorch 2.1+. No compiled extensions are needed.
 
 ```bash
-pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for wandb
+pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for W&B and TensorBoard
 pytest                                 # several minutes on CPU; pytest tests/test_neural_map.py runs one file
 ```
 
@@ -141,12 +141,16 @@ minkocc-train configs/minkocc_zero.yaml
 torchrun --nproc_per_node 8 -m minkocc.cli.train configs/minkocc_zero.yaml
 minkocc-train configs/minkocc_zero.yaml train.lr=2e-4 data.batch_size=1   # dotted overrides
 minkocc-train configs/minkocc_zero.yaml --resume auto
+docker/train.sh configs/minkocc_zero.yaml          # from the host: detached in the container, resumable
+docker/tensorboard.sh                              # charts at http://localhost:6006
 
 minkocc-eval configs/minkocc_zero.yaml work_dirs/minkocc_zero/latest.pth
 ```
 
-Each run writes `config.yaml` (the resolved config), `train.log`, `log.jsonl`
-and checkpoints to `train.work_dir`. Evaluation reports the standard Occ3D
+Each run writes `config.yaml` (the resolved config), `train.log`, `log.jsonl`,
+TensorBoard logs and checkpoints (`best.pth` for the best val mIoU) to
+`train.work_dir`, and to Weights & Biases once you have run `wandb login`
+([docs/training.md](docs/training.md#tracking), "Tracking"). Evaluation reports the standard Occ3D
 mIoU (camera-mask voxels, for prediction and ground truth alike), geometry
 IoU and RayIoU (SparseOcc protocol), frame by frame. With
 `eval.neural_map.enabled` (on in `minkocc_zero.yaml`) it then reports the

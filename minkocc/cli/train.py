@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from ..engine.trainer import Trainer
 
-    Trainer(cfg, resume=args.resume, device=args.device).fit()
+    Trainer(cfg, resume=args.resume, device=args.device, config_path=args.config).fit()
 
 
 if __name__ == "__main__":

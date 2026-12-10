@@ -1,4 +1,7 @@
-"""Training loop: phases, semi-supervised sampling, EMA teacher, DDP, AMP, checkpoints."""
+"""Training loop: phases, semi-supervised sampling, EMA teacher, DDP, AMP, checkpoints.
+
+What a run logs, and where, is in :mod:`minkocc.engine.tracking`.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from ..config import Config, PhaseConfig, phase_for_epoch
+from ..constants import IGNORE_LABEL, STATE_OCCUPIED
 from ..data import (
     NuScenesOccDataset,
     SemiSupervisedBatchSampler,
@@ -27,8 +31,10 @@ from ..data import (
     occ3d_available,
 )
 from ..eval import build_val_loader, evaluate, format_metrics
+from ..geometry import flip_grid
 from ..losses import Objective, class_counts_for_dataset, load_class_weights
 from ..models import EMATeacher, MinkOcc
+from ..models.minkocc import dense_prediction
 from ..targets import build_targets
 from .distributed import (
     DistInfo,
@@ -37,6 +43,15 @@ from .distributed import (
     init_distributed,
     seed_everything,
     unwrap,
+)
+from .tracking import (
+    NO_CLASS,
+    Tracker,
+    bev_image,
+    camera_image,
+    legend_image,
+    panel,
+    run_metadata,
 )
 
 log = logging.getLogger("minkocc")
@@ -160,8 +175,15 @@ def _amp_dtype(cfg: Config, device: torch.device) -> torch.dtype | None:
 
 
 class Trainer:
-    def __init__(self, cfg: Config, resume: str = "", device: torch.device | str | None = None):
+    def __init__(
+        self,
+        cfg: Config,
+        resume: str = "",
+        device: torch.device | str | None = None,
+        config_path: str = "",
+    ):
         self.cfg = cfg
+        self.config_path = config_path
         self.dist: DistInfo = init_distributed()
         self.device = torch.device(device) if device is not None else default_device(self.dist)
         tcfg = cfg.train
@@ -248,7 +270,9 @@ class Trainer:
         self.teacher: EMATeacher | None = None
         self.epoch = 0
         self.step = 0
-        self.wandb = None
+        self.best = -math.inf  # best value of train.best_metric so far
+        self.resumed = False
+        self.tracker = Tracker(cfg, self.work_dir, enabled=False)  # replaced in fit()
         if resume:
             self._resume(resume)
 
@@ -350,6 +374,7 @@ class Trainer:
             "teacher": self.teacher.state_dict() if self.teacher is not None else None,
             "epoch": self.epoch,
             "step": self.step,
+            "best": self.best,
             "config": self.cfg.to_dict(),
         }
         tmp = path + ".tmp"
@@ -369,34 +394,108 @@ class Trainer:
         self.optimizer.load_state_dict(state["optimizer"])
         self.scaler.load_state_dict(state["scaler"])
         self.epoch, self.step = state["epoch"], state["step"]
+        self.best = state.get("best", -math.inf)
+        self.resumed = True
         if state.get("teacher") is not None:
             self.teacher = EMATeacher(unwrap(self.model))
             self.teacher.load_state_dict(state["teacher"])
         log.info("resumed from %s at epoch %d", path, self.epoch)
 
-    # ---------------------------------------------------------- logging
-    def _log(self, record: dict) -> None:
-        if not self.dist.is_main:
+    # ---------------------------------------------------------- tracking
+    def _start_tracking(self) -> None:
+        cfg, ds = self.cfg, self.train_set
+        net = unwrap(self.model)
+        meta = run_metadata(cfg, self.config_path)
+        meta.update(
+            {
+                "train_frames": len(ds),
+                "labelled_frames": len(ds.labelled_indices),
+                "iters_per_epoch": self.iters_per_epoch,
+                "gpus": self.dist.world_size,
+                "params_M": round(sum(p.numel() for p in net.parameters()) / 1e6, 2),
+                "trainable_params_M": round(
+                    sum(p.numel() for p in net.parameters() if p.requires_grad) / 1e6, 2
+                ),
+            }
+        )
+        self.tracker = Tracker(
+            cfg, self.work_dir, enabled=self.dist.is_main, resumed=self.resumed, meta=meta
+        )
+        names = list(cfg.classes.names)
+        palette = cfg.classes.palette()
+        self.tracker.images({"legend": legend_image(names[:-1], palette[:-1])}, self.step)
+        if self.class_weight is not None:
+            rows = [[n, float(w)] for n, w in zip(names, self.class_weight.tolist())]
+            self.tracker.table("class_weights", ["class", "weight"], rows, self.step)
+
+    def _log(self, record: dict, section: str = "") -> None:
+        self.tracker.log(record, self.step, section)
+
+    def _front_camera(self) -> int:
+        cams = list(self.cfg.data.cameras)
+        return cams.index("CAM_FRONT") if "CAM_FRONT" in cams else 0
+
+    def _train_preview(self, batch: dict, out, targets) -> None:
+        """The first frame of the batch: front camera | training target | prediction."""
+        cls = self.cfg.classes
+        pred = dense_prediction(out, unwrap(self.model).grid.shape)[0].cpu().numpy()
+        state = targets.state[0].cpu().numpy()
+        sem = targets.semantics[0].cpu().numpy()
+        target = np.full(state.shape, cls.free_label, np.uint8)
+        occupied = state == STATE_OCCUPIED
+        target[occupied] = np.where(sem[occupied] == IGNORE_LABEL, NO_CLASS, sem[occupied])
+        # Undo the BEV flip augmentation (its own inverse), so the view matches the camera.
+        g = batch["grid_from_ego"][0].cpu().numpy()
+        target, pred = (flip_grid(a, bool(g[0, 0] < 0), bool(g[1, 1] < 0)) for a in (target, pred))
+        palette = cls.palette()
+        cam = camera_image(batch["images"][0, self._front_camera()], 400)
+        img = panel(
+            [
+                ("front camera", cam),
+                ("target (grey: no class)", bev_image(target, palette, cls.free_label)),
+                ("prediction", bev_image(pred, palette, cls.free_label)),
+            ]
+        )
+        self.tracker.images(
+            {"preview/train": img}, self.step, {"preview/train": str(batch["token"][0])}
+        )
+
+    @torch.no_grad()
+    def _val_previews(self, loader) -> None:
+        """A few fixed val frames: front camera | Occ3D (camera mask) | prediction."""
+        n = self.cfg.train.tracking.preview_frames
+        if n <= 0 or not self.dist.is_main:
             return
-        with open(os.path.join(self.work_dir, "log.jsonl"), "a") as f:
-            f.write(json.dumps(record) + "\n")
-        if self.wandb is not None:
-            self.wandb.log(
-                {k: v for k, v in record.items() if isinstance(v, int | float)}, step=self.step
+        ds = loader.dataset
+        cls, net = self.cfg.classes, unwrap(self.model)
+        palette = cls.palette()
+        was_training = net.training
+        net.eval()
+        images, captions = {}, {}
+        for k, i in enumerate(np.linspace(0, len(ds) - 1, n).round().astype(int).tolist()):
+            batch = move_to_device(collate([ds[i]]), self.device)
+            with torch.autocast(
+                self.device.type,
+                dtype=self.amp_dtype or torch.float32,
+                enabled=self.amp_dtype is not None,
+            ):
+                out = net(batch)
+            pred = dense_prediction(out, net.grid.shape)[0].cpu().numpy()
+            gt = batch["occ3d_semantics"][0].cpu().numpy()
+            mask = batch["occ3d_mask_camera"][0].cpu().numpy().astype(bool)
+            gt = np.where(mask, gt, cls.free_label)
+            known = mask.any(axis=2)
+            name = f"preview/val_{k}"
+            images[name] = panel(
+                [
+                    ("front camera", camera_image(batch["images"][0, self._front_camera()], 400)),
+                    ("Occ3D (camera mask)", bev_image(gt, palette, cls.free_label, known=known)),
+                    ("prediction", bev_image(pred, palette, cls.free_label, known=known)),
+                ]
             )
-
-    def _init_wandb(self) -> None:
-        if self.dist.is_main and self.cfg.train.wandb_project:
-            import wandb
-
-            wandb.init(
-                project=self.cfg.train.wandb_project,
-                name=os.path.basename(os.path.normpath(self.work_dir)),
-                dir=self.work_dir,
-                config=self.cfg.to_dict(),
-                resume="allow",
-            )
-            self.wandb = wandb
+            captions[name] = str(batch["token"][0])
+        net.train(was_training)
+        self.tracker.images(images, self.step, captions)
 
     # ------------------------------------------------------------- train
     def train_step(self, batch: dict, phase: PhaseConfig) -> dict[str, float]:
@@ -439,6 +538,9 @@ class Trainer:
         stats["loss"] = float(loss.detach())
         if last:
             stats.update(self._optimizer_step(phase))
+            interval = cfg.train.tracking.preview_interval
+            if interval > 0 and self.dist.is_main and self.step % interval == 0:
+                self._train_preview(batch, out, targets)
         stats["num_voxels"] = float(len(out.coords)) / out.batch_size
         decoder = unwrap(self.model).decoder
         if decoder.keep_recall:
@@ -449,13 +551,13 @@ class Trainer:
 
     def _optimizer_step(self, phase: PhaseConfig) -> dict[str, float]:
         """Apply the gradients summed since the last step."""
-        stats = {}
-        if phase.grad_clip > 0:
-            self.scaler.unscale_(self.optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                unwrap(self.model).parameters(), phase.grad_clip
-            )
-            stats["grad_norm"] = float(grad_norm)
+        self.scaler.unscale_(self.optimizer)
+        # Norm before clipping (no clipping with grad_clip <= 0).
+        max_norm = phase.grad_clip if phase.grad_clip > 0 else math.inf
+        grad_norm = torch.nn.utils.clip_grad_norm_(unwrap(self.model).parameters(), max_norm)
+        stats = {"grad_norm": float(grad_norm)}
+        if self.scaler.is_enabled():
+            stats["amp_scale"] = float(self.scaler.get_scale())
         self.scaler.step(self.optimizer)
         self.scaler.update()
         self.optimizer.zero_grad(set_to_none=True)
@@ -486,22 +588,40 @@ class Trainer:
         )
         self.model.train()
         running: dict[str, list[float]] = defaultdict(list)
-        t0 = time.time()
+        cuda = self.device.type == "cuda"
+        t0 = t_last = time.time()
+        waited = 0.0
+        frames_per_batch = cfg.data.batch_size * self.dist.world_size
         for i, batch in enumerate(self.loader):
+            waited += time.time() - t_last
             stats = self.train_step(batch, phase)
+            t_last = time.time()
             for k, v in stats.items():
                 running[k].append(v)
             if (i + 1) % cfg.train.log_interval == 0 or i + 1 == self.iters_per_epoch:
                 avg = {k: sum(v) / len(v) for k, v in running.items()}
-                dt = (time.time() - t0) / len(running["loss"])
+                n = len(running["loss"])
+                dt = (t_last - t0) / n
+                left = (cfg.train.epochs - self.epoch) * self.iters_per_epoch - (i + 1)
+                timing = {
+                    "time/step_s": dt,
+                    "time/data_s": waited / n,  # waiting for the data loader
+                    "time/frames_per_s": frames_per_batch / dt,
+                    "time/eta_h": left * dt / 3600,
+                }
+                if cuda:
+                    timing["gpu/peak_mem_gb"] = torch.cuda.max_memory_allocated(self.device) / 2**30
+                    torch.cuda.reset_peak_memory_stats(self.device)
                 log.info(
-                    "[%d][%d/%d] lr %.2e %s (%.2fs/it)",
+                    "[%d][%d/%d] lr %.2e %s (%.2fs/it, data %.2fs, eta %.1fh)",
                     self.epoch + 1,
                     i + 1,
                     self.iters_per_epoch,
                     self.optimizer.param_groups[0]["lr"],
                     " ".join(f"{k} {v:.4f}" for k, v in avg.items()),
                     dt,
+                    waited / n,
+                    timing["time/eta_h"],
                 )
                 self._log(
                     {
@@ -509,42 +629,77 @@ class Trainer:
                         "step": self.step,
                         "lr": self.optimizer.param_groups[0]["lr"],
                         **avg,
-                    }
+                        **timing,
+                    },
+                    section="train",
                 )
                 running.clear()
                 t0 = time.time()
+                waited = 0.0
         if self.micro:  # the epoch ended part-way through an accumulation
             self._optimizer_step(phase)
 
-    def run_eval(self) -> dict:
-        loader = build_val_loader(self.cfg, self.dist)
+    def run_eval(self, scene_stride: int = 1) -> dict:
+        t0 = time.time()
+        loader = build_val_loader(self.cfg, self.dist, scene_stride)
         result = evaluate(
             self.model, loader, self.cfg, self.device, self.dist, amp_dtype=self.amp_dtype
         )
         log.info("evaluation after epoch %d:\n%s", self.epoch, format_metrics(result))
-        flat = {"epoch": self.epoch, "step": self.step}
+        flat = {"epoch": self.epoch, "step": self.step, "val/scene_stride": scene_stride}
         flat.update({f"val/{k}": v for k, v in result.items() if isinstance(v, float)})
         flat.update({f"val/IoU/{k}": v for k, v in result["per_class_IoU"].items()})
+        for k, v in result.get("per_class_RayIoU", {}).items():
+            flat[f"val/RayIoU_class/{k}"] = v
         for key, fused in result.items():  # neural_map -> val/map, neural_map_x -> val/map_x
             if key.startswith("neural_map"):
                 prefix = "val/map" + key[len("neural_map") :]
                 flat.update({f"{prefix}/{k}": v for k, v in fused.items() if isinstance(v, float)})
+                flat.update({f"{prefix}/IoU/{k}": v for k, v in fused["per_class_IoU"].items()})
+        flat["val/time_min"] = (time.time() - t0) / 60
         self._log(flat)
+        self._eval_tables(result)
+        self._val_previews(loader)
+        if scene_stride == self.cfg.train.eval_scene_stride:  # compare like with like
+            self._keep_best(result)
         return result
 
+    def _eval_tables(self, result: dict) -> None:
+        """Per-class IoU (and RayIoU, and the neural map's IoU) in one table."""
+        columns, values = ["class", "IoU"], [result["per_class_IoU"]]
+        if "per_class_RayIoU" in result:
+            columns.append("RayIoU")
+            values.append(result["per_class_RayIoU"])
+        if "neural_map" in result:
+            columns.append("IoU, neural map")
+            values.append(result["neural_map"]["per_class_IoU"])
+        rows = [[name] + [v.get(name, float("nan")) for v in values] for name in values[0]]
+        self.tracker.table("val/per_class", columns, rows, self.step)
+
+    def _keep_best(self, result: dict) -> None:
+        key = self.cfg.train.best_metric
+        value = result.get(key)
+        if not key or not isinstance(value, float) or not value > self.best:  # nan: never
+            return
+        self.best = value
+        self.save_checkpoint("best.pth")
+        log.info("best %s so far: %.2f (epoch %d) -> best.pth", key, value, self.epoch)
+        self.tracker.summary({f"best/{key}": value, "best/epoch": self.epoch})
+
     def fit(self) -> None:
-        self._init_wandb()
         tcfg = self.cfg.train
+        self._start_tracking()
         log.info("%d iterations per epoch, %d epochs", self.iters_per_epoch, tcfg.epochs)
-        while self.epoch < tcfg.epochs:
-            self.train_epoch()
-            self.epoch += 1
-            self.save_checkpoint("latest.pth")
-            last = self.epoch == tcfg.epochs
-            if tcfg.eval_interval > 0 and (self.epoch % tcfg.eval_interval == 0 or last):
-                self.save_checkpoint(f"epoch_{self.epoch}.pth")
-                if self.can_evaluate:
-                    self.run_eval()
-            barrier(self.dist)
-        if self.wandb is not None:
-            self.wandb.finish()
+        try:
+            while self.epoch < tcfg.epochs:
+                self.train_epoch()
+                self.epoch += 1
+                self.save_checkpoint("latest.pth")
+                last = self.epoch == tcfg.epochs
+                if tcfg.eval_interval > 0 and (self.epoch % tcfg.eval_interval == 0 or last):
+                    self.save_checkpoint(f"epoch_{self.epoch}.pth")
+                    if self.can_evaluate:
+                        self.run_eval(1 if last else tcfg.eval_scene_stride)
+                barrier(self.dist)
+        finally:
+            self.tracker.close()

@@ -497,6 +497,64 @@ ratio 0.9 and no split file. The new configs follow the paper instead.
   printed after the single-frame table with the difference. The first frames
   of a scene have little to fuse, so the gain is an average over the scene.
 
+## Tracking
+
+A long run is started from the host, in the container, in a tmux session that
+outlives the shell:
+
+```bash
+docker/train.sh configs/minkocc_zero.yaml [key=value ...]
+docker/tensorboard.sh        # charts at http://localhost:6006
+```
+
+`docker/train.sh` resumes from `<work_dir>/latest.pth` when there is one, so
+running it again after a crash or a reboot continues the run. Each run writes
+to `train.work_dir`:
+
+| File | What |
+|:--|:--|
+| `config.yaml` | the resolved config |
+| `train.log`, `work_dirs/console/<session>.log` | the console |
+| `log.jsonl` | every logged number, one record per line |
+| `tensorboard/` | the same numbers, the pictures and the config (`train.tracking.tensorboard`) |
+| `wandb/` | the Weights & Biases run (`train.tracking.wandb_project`) |
+| `latest.pth`, `epoch_<n>.pth`, `best.pth` | checkpoints; `best.pth` has the best `train.best_metric` of the periodic evaluations |
+
+What is logged (`minkocc/engine/tracking.py`):
+
+* **Every `train.log_interval` steps** (`train/`): each loss term, the
+  learning rate, the gradient norm before clipping, decoder voxels per frame,
+  seconds per step and per step spent waiting for data, frames per second,
+  hours left, and peak GPU memory.
+* **Each evaluation** (`val/`): mIoU, geometry IoU, RayIoU, per-class IoU and
+  RayIoU, the neural map's scores (`val/map/`), the time it took, and a table
+  of per-class scores. Evaluations before the last score every
+  `train.eval_scene_stride`-th val scene (4: 38 of 150 scenes, about 40
+  minutes instead of 2.5 hours); the last scores the whole split.
+  `val/scene_stride` tells them apart. `best.pth` and `best/` in the W&B
+  summary hold the best mIoU among the evaluations on the same scenes.
+* **Pictures**: a bird's-eye view (the highest occupied voxel of each column,
+  darker when lower, ego vehicle in the middle, front up) next to the front
+  camera. At each evaluation `train.tracking.preview_frames` fixed val frames,
+  Occ3D against the prediction; every `train.tracking.preview_interval` steps
+  a training frame, its target against the prediction. A legend is logged at
+  the start.
+* **The run**: git commit, branch and uncommitted changes, config file, target
+  folder, a hash of the class counts, GPU, parameter count, class weights.
+
+**Weights & Biases.** `minkocc_zero.yaml` logs to the W&B project `minkocc`.
+Log in once in the container (`docker exec -it <container> wandb login`); the
+key is kept in the cache volume (`$NETRC`), so it survives a rebuild, and
+`docker/start.sh` also passes `WANDB_API_KEY` through from the host. Without a
+login, runs are kept offline in `<work_dir>/wandb` and uploaded later with
+`wandb sync <work_dir>/wandb/offline-run-*`. Runs are grouped by config file;
+the full config is the run's W&B config, so runs can be compared and filtered
+by any setting. A resumed run continues the same W&B run; a new run in the same
+`work_dir` starts a new one.
+
+Tuning uses the val split, as published work does, so val numbers that guided
+a choice are optimistic.
+
 ## What has not been verified
 
 * No training run on real nuScenes data. There is no accuracy number for

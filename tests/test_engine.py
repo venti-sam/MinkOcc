@@ -66,6 +66,8 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
             "train.eval_interval": 1,
             "train.warmup_iters": 1,
             "train.teacher.threshold": 0.0,
+            "train.tracking.preview_interval": 1,
+            "train.tracking.preview_frames": 1,
             "eval.max_samples": 2,
             "loss.class_weights.type": "effective_number",
             "loss.class_weights.counts_file": str(tmp_path / "counts.json"),
@@ -84,6 +86,13 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
     semi = [r for r in train_logs if r["epoch"] == 2]
     assert all({"bce", "ce3d", "ce3d_teacher", "render_sem", "render_cov"} <= set(r) for r in semi)
     assert all(np.isfinite(r["loss"]) for r in train_logs)
+    assert all({"grad_norm", "time/step_s", "time/eta_h"} <= set(r) for r in train_logs)
+    try:
+        import tensorboard  # noqa: F401
+
+        assert any((work / "tensorboard").iterdir())  # scalars, previews, tables
+    except ImportError:
+        pass
     counts = json.loads((tmp_path / "counts.json").read_text())
     assert counts["num_frames"] == len(trainer.train_set.labelled_indices)
     assert (work / "latest.pth").exists() and (work / "epoch_2.pth").exists()

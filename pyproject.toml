@@ -25,7 +25,7 @@ dependencies = [
 data = ["nuscenes-devkit>=1.1.11", "pyquaternion>=0.9"]
 # 2D pseudo-label generation with Grounding-DINO + SAM (Hugging Face).
 pseudo = ["transformers>=4.40", "pillow>=10.0"]
-logging = ["wandb>=0.16"]
+logging = ["wandb>=0.16", "tensorboard>=2.14"]
 dev = ["pytest>=7.4", "ruff>=0.4"]
 
 [project.scripts]

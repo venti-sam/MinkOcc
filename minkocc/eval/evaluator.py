@@ -24,10 +24,18 @@ from .metrics import OccupancyMetrics
 from .rayiou import RayIoU, RayOrigins
 
 
-def build_val_loader(cfg: Config, info: DistInfo | None = None) -> DataLoader:
+def build_val_loader(
+    cfg: Config, info: DistInfo | None = None, scene_stride: int = 1
+) -> DataLoader:
+    """The val split; with ``scene_stride`` n > 1 only every n-th scene (whole
+    scenes, so the neural map still sees consecutive frames)."""
     info = info or DistInfo()
     ds = NuScenesOccDataset(cfg, "val")
     idx = np.arange(len(ds))
+    if scene_stride > 1:
+        names = sorted({i["scene_name"] for i in ds.infos})
+        kept = set(names[::scene_stride])
+        idx = np.asarray([i for i in idx.tolist() if ds.infos[i]["scene_name"] in kept], np.int64)
     if cfg.eval.max_samples > 0:
         idx = idx[: cfg.eval.max_samples]
     if cfg.eval.neural_map.enabled:

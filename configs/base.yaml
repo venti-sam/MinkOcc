@@ -131,6 +131,14 @@ train:
   amp: true                         # mixed precision: without it the ViT makes a training step 2.2x slower
   log_interval: 50
   eval_interval: 5
+  eval_scene_stride: 4              # evaluations before the last: every 4th val scene (the last: all)
+  best_metric: mIoU                 # keep <work_dir>/best.pth for the best val mIoU
+  tracking:                         # <work_dir>/log.jsonl always (minkocc/engine/tracking.py)
+    tensorboard: true               # <work_dir>/tensorboard; view with docker/tensorboard.sh
+    wandb_project: ""               # Weights & Biases project; "" = off
+    wandb_mode: auto                # online with a W&B login, else offline (wandb sync later)
+    preview_frames: 4               # val frames drawn at each evaluation
+    preview_interval: 2000          # steps between drawings of a training frame
 
 eval:
   use_camera_mask: true

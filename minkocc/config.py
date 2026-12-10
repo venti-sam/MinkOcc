@@ -289,6 +289,23 @@ class TeacherConfig:
 
 
 @dataclass
+class TrackingConfig:
+    """Where a run's numbers and pictures go (:mod:`minkocc.engine.tracking`).
+    ``<work_dir>/log.jsonl`` is always written."""
+
+    tensorboard: bool = True  # <work_dir>/tensorboard
+    wandb_project: str = ""  # Weights & Biases project; "" = no W&B
+    wandb_entity: str = ""  # W&B user or team; "" = the login's default
+    # "auto": online if a W&B login is found, else offline (``wandb sync`` later);
+    # or "online" / "offline".
+    wandb_mode: str = "auto"
+    run_name: str = ""  # default: the work_dir's folder name
+    tags: list[str] = field(default_factory=list)
+    preview_frames: int = 4  # val frames drawn at each evaluation (Occ3D | prediction)
+    preview_interval: int = 2000  # optimizer steps between drawings of a training frame; 0 = never
+
+
+@dataclass
 class TrainConfig:
     work_dir: str = "work_dirs/minkocc"
     load_from: str = ""  # initial model weights (a checkpoint from this codebase)
@@ -308,8 +325,14 @@ class TrainConfig:
     seed: int = 0
     log_interval: int = 50
     eval_interval: int = 5  # epochs; 0 disables periodic evaluation
+    # Evaluations before the last score every n-th val scene only (faster); the
+    # last one scores the whole split.
+    eval_scene_stride: int = 1
     max_iters_per_epoch: int = 0  # 0 = full epoch (for smoke tests)
-    wandb_project: str = ""
+    # Keep <work_dir>/best.pth for the best value of this evaluation result
+    # (higher is better); "" = no best checkpoint.
+    best_metric: str = "mIoU"
+    tracking: TrackingConfig = field(default_factory=TrackingConfig)
     find_unused_parameters: bool = True
     phases: list[PhaseConfig] = field(default_factory=lambda: [PhaseConfig()])
     teacher: TeacherConfig = field(default_factory=TeacherConfig)
@@ -495,6 +518,8 @@ def _validate(cfg: Config) -> None:
         last = p.until_epoch
     if last < cfg.train.epochs:
         raise ValueError("the last phase must cover train.epochs")
+    if cfg.train.tracking.wandb_mode not in ("auto", "online", "offline"):
+        raise ValueError(f"unknown train.tracking.wandb_mode {cfg.train.tracking.wandb_mode!r}")
     if cfg.data.sup2d_label_space not in ("occ3d", "legacy_gsam18"):
         raise ValueError(f"unknown sup2d_label_space {cfg.data.sup2d_label_space!r}")
     m = cfg.model

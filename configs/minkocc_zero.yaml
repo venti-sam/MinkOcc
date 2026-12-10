@@ -37,6 +37,8 @@ loss:
 
 train:
   work_dir: work_dirs/minkocc_zero
+  tracking:
+    wandb_project: minkocc          # W&B, online once `wandb login` was run (docs/training.md, "Tracking")
   teacher:
     momentum: 0.999
     threshold: 0.7
