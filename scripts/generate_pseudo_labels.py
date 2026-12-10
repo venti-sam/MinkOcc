@@ -30,13 +30,13 @@ from tqdm import tqdm
 from minkocc.config import load_config
 from minkocc.data import load_infos
 from minkocc.data.pseudo_labels import (
-    PROMPTS,
     downsample_masks,
     merge_detections,
     phrase_to_label,
     prompt_groups,
 )
 from minkocc.data.supervision2d import save_label_map
+from minkocc.taxonomy import Taxonomy
 
 
 class _BackboneCache:
@@ -67,6 +67,7 @@ class GroundedSAM:
         sam_id: str,
         box_threshold: float,
         text_threshold: float,
+        classes: Taxonomy,
         half: bool = True,
     ):
         from transformers import (
@@ -76,6 +77,7 @@ class GroundedSAM:
             SamProcessor,
         )
 
+        self.classes = classes
         self.device = torch.device(device)
         self.dino_proc = AutoProcessor.from_pretrained(dino_id)
         self.dino = (
@@ -109,7 +111,9 @@ class GroundedSAM:
         res = self._post_process(outputs, inputs, image.size[::-1])
         # transformers >= 4.51 returns the phrases as "text_labels" ("labels" becomes ids).
         names = res["text_labels"] if "text_labels" in res else res["labels"]
-        labels = torch.tensor([phrase_to_label(str(n)) for n in names], dtype=torch.int64)
+        labels = torch.tensor(
+            [phrase_to_label(str(n), self.classes) for n in names], dtype=torch.int64
+        )
         return res["boxes"].float().cpu(), res["scores"].float().cpu(), labels
 
     def detect_groups(self, image, groups: list[list[str]]):
@@ -172,7 +176,9 @@ def main() -> None:
 
     cfg = load_config(args.config, args.overrides)
     if cfg.data.sup2d_label_space != "occ3d":
-        raise SystemExit("set data.sup2d_label_space=occ3d: this script writes Occ3D ids")
+        raise SystemExit(
+            "set data.sup2d_label_space=occ3d: this script writes the ids of `classes`"
+        )
     infos = load_infos(cfg.data.train_info if args.split == "train" else cfg.data.val_info)
     infos = infos[args.shard :: args.num_shards]
     ds = cfg.data.sup2d_downsample
@@ -181,9 +187,15 @@ def main() -> None:
         round(cfg.data.original_image_size[1] / ds),
     )
     model = GroundedSAM(
-        args.device, args.dino, args.sam, args.box_threshold, args.text_threshold, not args.fp32
+        args.device,
+        args.dino,
+        args.sam,
+        args.box_threshold,
+        args.text_threshold,
+        cfg.classes,
+        not args.fp32,
     )
-    groups = prompt_groups(args.group_size)
+    groups = prompt_groups(cfg.classes, args.group_size)
 
     meta_written = False
     for info in tqdm(infos, desc=f"frames (shard {args.shard}/{args.num_shards})"):
@@ -192,7 +204,7 @@ def main() -> None:
             stem = os.path.splitext(os.path.basename(img_rel))[0]
             out = cfg.data.sup2d_template.format(root=cfg.data.root, cam=cam, stem=stem)
             if not meta_written:
-                _write_meta(os.path.dirname(os.path.dirname(out)), args, out_hw, model.half)
+                _write_meta(os.path.dirname(os.path.dirname(out)), args, cfg, out_hw, model.half)
                 meta_written = True
             if os.path.exists(out) and not args.overwrite:
                 continue
@@ -203,17 +215,18 @@ def main() -> None:
             save_label_map(out, label, conf)
 
 
-def _write_meta(directory: str, args, out_hw, half: bool) -> None:
+def _write_meta(directory: str, args, cfg, out_hw, half: bool) -> None:
     os.makedirs(directory, exist_ok=True)
     meta = {
-        "prompts": PROMPTS,
+        "prompts": cfg.classes.prompts,
+        "classes": list(cfg.classes.names),
         "dino": args.dino,
         "sam": args.sam,
         "box_threshold": args.box_threshold,
         "text_threshold": args.text_threshold,
         "group_size": args.group_size,
         "precision": "fp16" if half else "fp32",
-        "label_space": "occ3d (0-16), 254 sky, 255 unlabelled",
+        "label_space": "class ids of `classes` (0 .. n-2), 254 sky, 255 unlabelled",
         "resolution_hw": list(out_hw),
         "overlap_rule": "highest Grounding-DINO score wins",
     }

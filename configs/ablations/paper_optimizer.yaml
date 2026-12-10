@@ -1,0 +1,17 @@
+# Ablation: the paper's optimizer (Adam without weight decay, the whole image
+# backbone at one rate, a short warm-up) in place of the usual recipe for
+# fine-tuning a ViT that the main config uses (AdamW with weight decay,
+# layer-wise rate decay, drop path; after ViTDet, arXiv 2203.16527).
+_base_: ../minkocc_zero.yaml
+
+model:
+  image:
+    drop_path: 0.0
+
+train:
+  optimizer: adam
+  weight_decay: 0.0
+  backbone_lr_mult: 0.1
+  layer_decay: 1.0
+  warmup_iters: 200
+  work_dir: work_dirs/ablations/paper_optimizer

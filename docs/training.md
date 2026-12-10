@@ -59,7 +59,12 @@ schedule (linear warm-up, then cosine) runs over all phases.
   counts (millions per class) every class saturates for the paper's
   beta = 0.9 and the weights come out uniform. So `n_c` is the mean number of
   voxels per frame and beta = 0.999. The paper does not say how `n_c` was
-  scaled.
+  scaled. The weight grows without bound as `n_c` goes to 0, so classes under
+  `loss.class_weights.min_count` (default 1 voxel per frame) get weight 0.
+  Zero-label counts need this: the 2D segmenter almost never finds a trailer
+  (0.005 voxels per frame), which without the floor took 16.96 of the 17
+  total weight, about 1000 times every other class, while its few voxels are
+  not trailers (`scripts/compare_targets_with_occ3d.py`).
 
 ## Image backbone
 
@@ -96,7 +101,7 @@ DINOv2 ones are patch 14 and are refused).
 |:--|:--|
 | `model.image.name` | `vit_small_patch16_dinov3.lvd1689m` (22M) costs what the ResNet-50 does. `vit_large_patch16_dinov3.lvd1689m` (300M) was measured frozen only: 433 ms per step |
 | `model.image.frozen` | the pretrained weights stay fixed; the pyramid and FPN still train. A third faster and 1.7 GiB less |
-| `train.backbone_lr_mult` | learning rate of the pretrained weights relative to `train.lr`: 0.1 by default, 1.0 for the ResNet as in the paper |
+| `train.backbone_lr_mult`, `train.layer_decay` | learning rate of the pretrained weights relative to `train.lr`: the top ViT block at 0.5, each block below at 0.7 x the one above (see "Training on one 16 GB GPU"); a ResNet at 1.0 throughout, as in the paper |
 | `model.image.pretrained` | `default` downloads the published weights once (343 MB for ViT-B, from the timm repository on Hugging Face); a checkpoint path; `''` for random weights |
 
 The weights are under the DINOv3 License, a licence of Meta's own: free to
@@ -122,6 +127,54 @@ Starting the classifiers at "empty" instead (the focal-loss prior) does not
 work here: Adam moves a bias by about the learning rate per step, so the
 classifiers stay stuck. After 40 steps the occupancy loss was four times
 that of the default start, and the teacher phase ran out of memory.
+
+## Training on one 16 GB GPU
+
+What keeps a training step of `minkocc_zero` inside 16 GB (RTX 5080):
+
+* mixed precision, in bfloat16 on cards that have it, so no loss scaling;
+* the ViT blocks are recomputed in the backward pass instead of stored
+  (`model.image.checkpointing`, on by default);
+* at most 120,000 decoder voxels per frame in training (above);
+* `minkocc-train` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+  unless it is already set, so memory freed after one frame can hold a
+  larger one instead of fragmenting.
+
+On two real scenes a step of two frames peaked at 13.1 GB allocated, and the
+desktop holds about 0.6 GB of the card, so less than 2 GB is left for a
+frame with more voxels than those two had. A short run on the densest frames
+shows the real peak before a long run.
+
+Two frames per step is the paper's batch per GPU, but transformer recipes
+use 16 to 64. `train.accumulate=n` adds up the gradients of `n` batches
+before each optimizer step, at no memory cost. The schedule counts optimizer
+steps, so `n` divides their number; the learning rate is not rescaled. Batch
+norm still sees one batch at a time; in the sparse network it normalises
+over all voxels of the batch, tens of thousands, not over two samples.
+
+The optimizer follows the usual recipe for fine-tuning a ViT on a dense
+task, after ViTDet's ViT-B settings (arXiv 2203.16527); the paper's own
+optimizer is kept as an ablation:
+
+| | Default | `ablations/paper_optimizer.yaml` (the paper) |
+|:--|:--|:--|
+| Optimizer | AdamW, weight decay 0.05, none on biases, norms and the ViT's tokens | Adam, no weight decay |
+| ViT learning rate | top block 0.5 x lr, each block below 0.7 x the one above it (the first about 0.01 x lr) | 0.1 x lr for every block |
+| Drop path in the ViT | 0.1 | 0 |
+| Warm-up | 1000 steps from 0.1 x lr | 200 steps |
+| Precision, gradient clipping | bfloat16, norm clipped at 5 | the same |
+
+ViTDet uses weight decay 0.1; here it is 0.05 because the sparse network
+shares the optimizer. Early ViT blocks hold generic features and barely
+move; the top ones adapt to the task. Not compared here yet. The keys are
+`train.optimizer`, `train.weight_decay`, `train.backbone_lr_mult`,
+`train.layer_decay`, `model.image.drop_path` and `train.warmup_iters`. A
+ResNet backbone has no blocks to decay over: its configs set
+`train.layer_decay: 1.0` and `model.image.drop_path: 0.0`.
+
+One cosine runs over all phases. A checkpoint from the middle of the
+schedule, such as the end of phase 1 at epoch 12, when the rate is still 65%
+of its peak, understates what the finished schedule reaches.
 
 ## Camera-LiDAR fusion
 
@@ -186,6 +239,33 @@ On the benchmark scene the sparse-convolutional decoder can reach 73% of the
 occupied voxels even with perfect pruning; with the bottleneck it reaches
 all of them. The cost is about +45 ms and +0.9 GiB per batch-2 training step
 and 10 ms per inference frame.
+
+## Keep-or-drop decisions of the decoder
+
+Each decoder level classifies its voxels and keeps those above a threshold;
+the children of a kept voxel are the next level's candidates, so a voxel
+dropped at a coarse level takes everything inside it along. Measured on 60
+validation frames with one sweep: an occupied parent has about half of its 8
+children occupied at every level (51%, 45%, 42%), so most of the geometry is
+carved below the 3.2 m level. The LiDAR points fall in 20% of the occupied
+voxels; 43% have none within 0.4 m, 77% of those are ground, with a median
+range of 28 m (32 beams leave metres between rings out there). Until now only
+the 3.2 m level and the class head saw the cameras; the finer decisions used
+LiDAR features and the parent's summary. Three switches, all off by default
+and all label-free:
+
+| Switch | What it does |
+|:--|:--|
+| `model.depth_cue.strides` | adds the depth head's reading of each voxel to its features before its classifier: the probability that the surface seen at its pixel lies inside it, in front of it (hidden, no evidence) or behind it (the ray passes through: free), mean and maximum over the cameras that see it, and how many do. Two lookups in the cumulative depth map per voxel and camera, 25 MB for the map; a zero-initialised MLP. `[4, 2, 1]` covers 1.6, 0.8 and 0.4 m |
+| `model.decoder.keep_recall` | per intermediate level (3.2, 1.6, 0.8 m): the share of target-occupied voxels it must keep. Training follows, as a running average, the logit below which only the remaining share of those voxels fall; the level keeps voxels above it, never above logit 0. It is a buffer in the checkpoint, so inference cuts where training did, and training prunes the extra candidates by the same rule. The occupancy loss cannot learn this: it puts the cut at p = 0.5, as if a dropped and a kept voxel cost the same, and a differentiable cut gives no loss to a voxel that creates no children. The final 0.4 m level stays at p = 0.5. `model.decoder.max_train_voxels` still bounds memory. The recalls compound: 0.995 x 0.99 x 0.98 is 97% of the occupied voxels reached |
+| `model.depth.from_targets` | the depth head also learns from the nearest occupied voxel of the accumulated LiDAR target along each pixel, where the keyframe's returns leave the cell empty; the keyframe's returns win. A voxel centre is up to 0.35 m from its surface, under the 0.5 m depth bin. Moving objects the target leaves out may give the background's depth behind them. Training frames with a LiDAR target only |
+
+`model.fusion.decoder_strides=[8, 4]` adds full camera attention at 1.6 m
+(training caps that level at 7,500 voxels per frame). The depth cue is the
+cheap way to give the 0.8 and 0.4 m levels image evidence: attention there
+would need tens of thousands of voxels per frame. At 28 m a 0.4 m voxel is
+about 8 pixels wide, two cells of the finest image features, so 0.4 m is at
+the images' resolution limit and 0.8 m is comfortable.
 
 ## Confidence and the neural map
 
@@ -330,7 +410,12 @@ Each row changes one thing from `minkocc_zero.yaml`:
 |:--|:--|
 | Does the DINOv3 ViT-B beat the paper's ResNet-50? | `configs/ablations/resnet50.yaml` |
 | Fine-tune the image backbone or freeze it? | `model.image.frozen=true` |
+| Does the usual ViT fine-tuning recipe beat the paper's optimizer? | `configs/ablations/paper_optimizer.yaml` |
+| Does a larger effective batch help? | `train.accumulate=4` |
 | Does attention among voxels help? | `configs/ablations/sparse_conv.yaml` |
+| Do the fine keep-or-drop decisions need image evidence? | `configs/ablations/depth_cue.yaml`, `camera_s4.yaml`; all of this section together: `fine_decisions.yaml` |
+| Do recall-based keep thresholds beat p = 0.5? | `configs/ablations/keep_recall.yaml` |
+| Does depth supervision from the accumulated target help? | `configs/ablations/target_depth.yaml` |
 | Does the deformable fusion and depth head beat per-point fusion? | `configs/ablations/point_fusion.yaml` |
 | Do more input sweeps help, or smear movers? | `configs/ablations/sweeps5.yaml` |
 | Does self-training help? | `configs/ablations/no_self_training.yaml` |
@@ -360,7 +445,7 @@ fills in what is missing:
 | epochs per stage | 10 supervised + 20 weak |
 | which 10% | random scenes, seed 0, saved split |
 | LiDAR accumulation | whole-scene keyframes, box-compensated dynamics, ray-cast free space |
-| pseudo-label prompts | all Occ3D classes + sky |
+| pseudo-label prompts | `classes.prompts`: all Occ3D classes + sky |
 | render resolution | 1/4 (225x400), 4096 rays per camera and step |
 | class-weight counts | mean voxels per frame, beta 0.999 (see above) |
 
@@ -379,7 +464,7 @@ momentum 0.999, threshold 0.7, non-free classes only.
 
 `labelled/semi10.yaml` and the configs built on it use the full model (the
 base defaults). `labelled/semi10_paper.yaml` keeps the paper's architecture:
-ResNet-50 at the full learning rate, per-point fusion, no depth head, no
+ResNet-50 at the full learning rate, Adam without weight decay, per-point fusion, no depth head, no
 attention among voxels, no confidence head, no mixed precision. To separate
 the effect of the training fixes from the effect of the
 new architecture, run the reference protocol with the paper's architecture
@@ -388,7 +473,8 @@ too:
 ```bash
 minkocc-train configs/labelled/semi10.yaml model.fusion.type=point model.depth.enabled=false \
     model.bottleneck.type=none model.window_attention.strides=[] model.confidence=false \
-    model.image.backbone=resnet train.backbone_lr_mult=1.0 \
+    model.image.backbone=resnet model.image.drop_path=0 train.backbone_lr_mult=1.0 \
+    train.layer_decay=1.0 train.optimizer=adam train.weight_decay=0 train.warmup_iters=200 \
     train.work_dir=work_dirs/minkocc_semi10_paper_arch
 ```
 

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from minkocc.config import load_config
+from minkocc.config import load_config, phase_for_epoch
 from minkocc.constants import FREE_LABEL, IGNORE_LABEL, STATE_FREE, STATE_OCCUPIED
 from minkocc.engine.trainer import Trainer, WarmupCosine
 from minkocc.eval.metrics import OccupancyMetrics
@@ -43,18 +43,6 @@ def test_warmup_cosine():
     assert s(10) == pytest.approx(1e-3)
     assert s(100) == pytest.approx(1e-5)
     assert all(s(i) >= s(i + 1) for i in range(10, 100))
-
-
-@pytest.fixture()
-def lidar_targets(synthetic_root):
-    sem = scene_semantics()
-    state = np.where(sem != FREE_LABEL, STATE_OCCUPIED, STATE_FREE).astype(np.uint8)
-    for f in range(4):
-        os.makedirs(synthetic_root / f"lidar_targets/scene-{f // 2:04d}", exist_ok=True)
-        np.savez_compressed(
-            synthetic_root / f"lidar_targets/scene-{f // 2:04d}/tok{f}.npz", state=state
-        )
-    return synthetic_root
 
 
 def _phases():
@@ -117,6 +105,39 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
     assert resumed.epoch == 2 and resumed.step == 4 and resumed.teacher is not None
     resumed.fit()
     assert torch.load(work / "latest.pth", weights_only=False)["step"] == 6
+
+
+def test_gradient_accumulation(lidar_targets, tmp_path):
+    """Two batches per optimizer step: half the steps, and the same update as
+    one step on the sum of the two batches' gradients."""
+    cfg = make_test_config(
+        lidar_targets,
+        **{
+            "train.work_dir": str(tmp_path / "work"),
+            "train.epochs": 1,
+            "train.max_iters_per_epoch": 3,
+            "train.eval_interval": 0,
+            "train.accumulate": 2,
+            "data.batch_size": 1,
+        },
+    )
+    one_phase = "train.phases=[{name: all, until_epoch: 1, sampler: all}]"
+    cfg = load_config(None, [*_cfg_to_overrides(cfg), one_phase])
+    trainer = Trainer(cfg, device="cpu")
+    assert trainer.schedule.total == 2  # ceil(3 / 2) optimizer steps
+    phase = phase_for_epoch(cfg, 0)
+    batches = iter(trainer.loader)
+    before = [p.detach().clone() for p in trainer.model.parameters()]
+    stats = trainer.train_step(next(batches), phase)
+    assert trainer.step == 0 and trainer.micro == 1 and "grad_norm" not in stats
+    assert all(torch.equal(a, p) for a, p in zip(before, trainer.model.parameters()))
+    stats = trainer.train_step(next(batches), phase)
+    assert trainer.step == 1 and trainer.micro == 0 and "grad_norm" in stats
+    assert any(not torch.equal(a, p) for a, p in zip(before, trainer.model.parameters()))
+    # The third batch is flushed at the end of the epoch.
+    trainer.epoch = 0
+    trainer.train_epoch()
+    assert trainer.micro == 0 and trainer.step == 3
 
 
 @pytest.fixture()

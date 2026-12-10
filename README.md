@@ -163,7 +163,13 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 | `minkocc_zero.yaml` | **The main line.** No human labels: LiDAR geometry, voted classes, rendering, depth, confidence, then an EMA teacher. Transformer bottleneck, deformable fusion, neural map at evaluation. |
 | `minkocc_zero_mini.yaml` | The same on nuScenes-mini, small and short, for debugging. |
 | `ablations/resnet50.yaml` | The paper's image backbone: an ImageNet ResNet-50 instead of the DINOv3 ViT-B/16. |
+| `ablations/paper_optimizer.yaml` | The paper's optimizer (Adam, no weight decay, one rate for the whole image backbone) instead of the usual ViT fine-tuning recipe. |
 | `ablations/sparse_conv.yaml` | No attention among voxels: the generative sparse U-Net alone. |
+| `ablations/depth_cue.yaml` | The depth head's reading of each voxel before the keep-or-drop decision of the 1.6, 0.8 and 0.4 m decoder levels. |
+| `ablations/keep_recall.yaml` | Keep thresholds of the coarse decoder levels set from the target voxels (recall 99.5 / 99 / 98%) instead of p = 0.5. |
+| `ablations/target_depth.yaml` | The depth head also learns from the accumulated LiDAR target. |
+| `ablations/camera_s4.yaml` | Camera attention at the 1.6 m decoder level too. |
+| `ablations/fine_decisions.yaml` | All four of the above together. |
 | `ablations/point_fusion.yaml` | The paper's per-point camera fusion, no depth head. |
 | `ablations/sweeps5.yaml` | Five LiDAR sweeps as input instead of one keyframe. |
 | `ablations/no_self_training.yaml` | No EMA teacher. |
@@ -184,6 +190,9 @@ minkocc-train configs/minkocc_zero.yaml model.image.name=vit_small_patch16_dinov
 ```
 
 How each setting relates to the paper is in [docs/training.md](docs/training.md).
+
+The class list is a config section too (`classes:`, Occ3D-nuScenes by default): names, which
+classes move, and the prompts of the 2D pseudo-labeller. See [docs/data.md](docs/data.md#classes).
 
 ## Conventions
 

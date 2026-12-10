@@ -9,6 +9,7 @@ import os
 import sys
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -56,19 +57,73 @@ def setup_logging(work_dir: str | None, is_main: bool) -> None:
     root.propagate = False
 
 
-def param_groups(model: torch.nn.Module, backbone_lr_mult: float) -> list[dict]:
-    """The trainable parameters: one group, or two when the pretrained image
-    backbone has a learning rate of its own (``lr_scale`` times the schedule's)."""
-    params = [p for p in model.parameters() if p.requires_grad]
-    encoder = getattr(getattr(model, "module", model), "image_encoder", None)
-    if encoder is None or backbone_lr_mult == 1.0:
-        return [{"params": params}]
-    backbone = {id(p) for p in encoder.backbone_parameters()}
-    slow = [p for p in params if id(p) in backbone]
-    if not slow:
-        return [{"params": params}]
-    fast = [p for p in params if id(p) not in backbone]
-    return [{"params": fast}, {"params": slow, "lr_scale": backbone_lr_mult}]
+def param_groups(
+    model: torch.nn.Module,
+    backbone_lr_mult: float,
+    weight_decay: float = 0.0,
+    layer_decay: float = 1.0,
+) -> list[dict]:
+    """The trainable parameters, grouped by learning rate and weight decay.
+
+    A group's rate is ``lr_scale`` (default 1) times the schedule's. The
+    pretrained image backbone trains at ``backbone_lr_mult``; with
+    ``layer_decay`` < 1 each ViT block below the top gets that factor once
+    more (BEiT, ViTDet), so the early, generic blocks barely move. With
+    ``weight_decay`` > 0, biases, norms and a ViT's tokens get no decay
+    (``"weight_decay": 0.0`` in their group).
+    """
+    net = getattr(model, "module", model)
+    encoder = getattr(net, "image_encoder", None)
+    modules = encoder.backbone.pretrained_modules() if encoder is not None else []
+    in_backbone = {id(p) for m in modules for p in m.parameters()}
+    rest = [
+        (n, p) for n, p in net.named_parameters() if p.requires_grad and id(p) not in in_backbone
+    ]
+    groups = _decay_groups(rest, weight_decay, 1.0)
+    timm_body = len(modules) == 1 and hasattr(modules[0], "group_matcher")
+    if timm_body and (layer_decay != 1.0 or weight_decay > 0):
+        from timm.optim import param_groups_layer_decay
+
+        body = modules[0]
+        skip = body.no_weight_decay() if hasattr(body, "no_weight_decay") else ()
+        for g in param_groups_layer_decay(body, weight_decay, skip, layer_decay=layer_decay):
+            wd = g["weight_decay"] if weight_decay > 0 else None
+            groups.append(_group(g["params"], backbone_lr_mult * g["lr_scale"], wd))
+    else:
+        if layer_decay != 1.0:
+            raise ValueError("train.layer_decay needs a timm backbone with blocks")
+        named = [(n, p) for m in modules for n, p in m.named_parameters() if p.requires_grad]
+        groups += _decay_groups(named, weight_decay, backbone_lr_mult)
+    # One group per (rate, decay), in order of appearance.
+    merged: dict[tuple, dict] = {}
+    for g in groups:
+        key = (g.get("lr_scale", 1.0), g.get("weight_decay"))
+        if key in merged:
+            merged[key]["params"] += g["params"]
+        elif g["params"]:
+            merged[key] = g
+    return list(merged.values())
+
+
+def _group(params: list, lr_scale: float, weight_decay: float | None = None) -> dict:
+    group = {"params": list(params)}
+    if lr_scale != 1.0:
+        group["lr_scale"] = lr_scale
+    if weight_decay is not None:
+        group["weight_decay"] = weight_decay
+    return group
+
+
+def _decay_groups(named: list, weight_decay: float, lr_scale: float) -> list[dict]:
+    """Biases and norms (1-D parameters) get no weight decay."""
+    if weight_decay <= 0:
+        return [_group([p for _, p in named], lr_scale)]
+    flat = [p for n, p in named if p.ndim <= 1 or n.endswith(".bias")]
+    flat_ids = {id(p) for p in flat}
+    return [
+        _group([p for _, p in named if id(p) not in flat_ids], lr_scale, weight_decay),
+        _group(flat, lr_scale, 0.0),
+    ]
 
 
 class WarmupCosine:
@@ -175,12 +230,14 @@ class Trainer:
             )
         self.model = model
         opt_cls = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW}[tcfg.optimizer]
-        self.optimizer = opt_cls(
-            param_groups(model, tcfg.backbone_lr_mult), lr=tcfg.lr, weight_decay=tcfg.weight_decay
-        )
+        groups = param_groups(model, tcfg.backbone_lr_mult, tcfg.weight_decay, tcfg.layer_decay)
+        self.optimizer = opt_cls(groups, lr=tcfg.lr, weight_decay=tcfg.weight_decay)
+        # The schedule counts optimizer steps; with train.accumulate each takes several batches.
+        self.accumulate = tcfg.accumulate
+        self.micro = 0  # batches whose gradients wait for the next optimizer step
         self.schedule = WarmupCosine(
             tcfg.lr,
-            tcfg.epochs * self.iters_per_epoch,
+            tcfg.epochs * -(-self.iters_per_epoch // self.accumulate),
             tcfg.warmup_iters,
             tcfg.warmup_ratio,
             tcfg.min_lr_ratio,
@@ -270,7 +327,7 @@ class Trainer:
                 ds = self.train_set
                 source = "labelled Occ3D" if len(ds.labelled_indices) else "voted LiDAR-target"
                 log.info("computing class counts from %s frames -> %s", source, cw.counts_file)
-                counts = class_counts_for_dataset(ds, self.cfg.model.num_classes)
+                counts = class_counts_for_dataset(ds, self.cfg.classes.num_classes)
                 counts["split_file"] = self.cfg.data.split_file
                 os.makedirs(os.path.dirname(cw.counts_file) or ".", exist_ok=True)
                 with open(cw.counts_file, "w") as f:
@@ -348,7 +405,9 @@ class Trainer:
         lr = self.schedule(self.step)
         for group in self.optimizer.param_groups:
             group["lr"] = lr * group.get("lr_scale", 1.0)
-        targets = build_targets(batch, phase, cfg.data.ignore_unobserved)
+        targets = build_targets(
+            batch, phase, cfg.data.ignore_unobserved, free_label=cfg.classes.free_label
+        )
         pseudo = None
         if phase.teacher and self.teacher is not None and (~targets.has_occ3d_semantics).any():
             with torch.autocast(
@@ -370,24 +429,40 @@ class Trainer:
         if not torch.isfinite(loss):
             detail = {k: float(v.detach()) for k, v in losses.items()}
             raise FloatingPointError(f"non-finite loss at step {self.step}: {detail}")
-        self.optimizer.zero_grad(set_to_none=True)
-        self.scaler.scale(loss).backward()
-        grad_norm = None
+        self.micro += 1
+        last = self.micro == self.accumulate
+        # With several processes, only the last batch of a step averages the gradients.
+        sync = self.model.no_sync() if self.dist.enabled and not last else nullcontext()
+        with sync:
+            self.scaler.scale(loss / self.accumulate).backward()
+        stats = {k: float(v.detach()) for k, v in losses.items()}
+        stats["loss"] = float(loss.detach())
+        if last:
+            stats.update(self._optimizer_step(phase))
+        stats["num_voxels"] = float(len(out.coords)) / out.batch_size
+        decoder = unwrap(self.model).decoder
+        if decoder.keep_recall:
+            thresholds = decoder.keep_threshold.tolist()
+            for i, thr in enumerate(thresholds):  # deepest level first
+                stats[f"keep_threshold/s{2 ** (len(thresholds) - i)}"] = thr
+        return stats
+
+    def _optimizer_step(self, phase: PhaseConfig) -> dict[str, float]:
+        """Apply the gradients summed since the last step."""
+        stats = {}
         if phase.grad_clip > 0:
             self.scaler.unscale_(self.optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 unwrap(self.model).parameters(), phase.grad_clip
             )
+            stats["grad_norm"] = float(grad_norm)
         self.scaler.step(self.optimizer)
         self.scaler.update()
+        self.optimizer.zero_grad(set_to_none=True)
         if phase.teacher and self.teacher is not None:
-            self.teacher.update(unwrap(self.model), cfg.train.teacher.momentum)
+            self.teacher.update(unwrap(self.model), self.cfg.train.teacher.momentum)
         self.step += 1
-        stats = {k: float(v.detach()) for k, v in losses.items()}
-        stats["loss"] = float(loss.detach())
-        if grad_norm is not None:
-            stats["grad_norm"] = float(grad_norm)
-        stats["num_voxels"] = float(len(out.coords)) / out.batch_size
+        self.micro = 0
         return stats
 
     def train_epoch(self) -> None:
@@ -438,6 +513,8 @@ class Trainer:
                 )
                 running.clear()
                 t0 = time.time()
+        if self.micro:  # the epoch ended part-way through an accumulation
+            self._optimizer_step(phase)
 
     def run_eval(self) -> dict:
         loader = build_val_loader(self.cfg, self.dist)

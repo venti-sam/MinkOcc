@@ -14,6 +14,7 @@ model:
   image:
     backbone: resnet
     depth: 18
+    drop_path: 0.0                  # a ResNet has no ViT blocks
     fpn_channels: 64
 
 loss:
@@ -22,6 +23,7 @@ loss:
 
 train:
   work_dir: work_dirs/minkocc_zero_mini
+  layer_decay: 1.0                  # a ResNet trains at one rate
   epochs: 4
   eval_interval: 2
   log_interval: 10

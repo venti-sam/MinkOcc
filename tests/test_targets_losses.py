@@ -33,26 +33,32 @@ def _batch(b=2):
 def test_unobserved_voxels_are_unknown_not_free():
     batch = _batch()
     state = occ3d_state(
-        batch["occ3d_semantics"], batch["occ3d_mask_camera"], ignore_unobserved=True
+        batch["occ3d_semantics"],
+        batch["occ3d_mask_camera"],
+        ignore_unobserved=True,
+        free_label=FREE_LABEL,
     )
     assert state[0, 7, 7, 3] == STATE_UNKNOWN
     assert state[0, 2, 3, 1] == STATE_OCCUPIED and state[0, 0, 0, 0] == STATE_FREE
     legacy = occ3d_state(
-        batch["occ3d_semantics"], batch["occ3d_mask_camera"], ignore_unobserved=False
+        batch["occ3d_semantics"],
+        batch["occ3d_mask_camera"],
+        ignore_unobserved=False,
+        free_label=FREE_LABEL,
     )
     assert legacy[0, 7, 7, 3] == STATE_OCCUPIED
 
 
 def test_build_targets_picks_source_per_sample():
     batch = _batch()
-    t = build_targets(batch, PhaseConfig(occ3d=True, lidar=True))
+    t = build_targets(batch, PhaseConfig(occ3d=True, lidar=True), free_label=FREE_LABEL)
     assert t.has_semantics.tolist() == [True, False]
     assert t.state[0, 2, 3, 1] == STATE_OCCUPIED  # Occ3D for the labelled frame
     assert t.state[1, 2, 3, 1] == STATE_UNKNOWN  # LiDAR target for the unlabelled one
     assert t.state[1, 1, 1, 1] == STATE_OCCUPIED and t.state[1, 1, 2, 1] == STATE_FREE
     assert (t.semantics[1] == IGNORE_LABEL).all()
     # Paper phase 2: no Occ3D at all, LiDAR targets everywhere.
-    t2 = build_targets(batch, PhaseConfig(occ3d=False, lidar=True))
+    t2 = build_targets(batch, PhaseConfig(occ3d=False, lidar=True), free_label=FREE_LABEL)
     assert not t2.has_semantics.any() and t2.state[0, 1, 1, 1] == STATE_OCCUPIED
 
 
@@ -105,6 +111,23 @@ def test_effective_number_weights():
     np.testing.assert_allclose(w[:3].mean(), 1.0)
     # With raw counts and beta = 0.9 every class saturates: uniform weights.
     np.testing.assert_allclose(effective_number_weights([1e6, 1e4, 500], 0.9), [1.0, 1.0, 1.0])
+
+
+def test_effective_number_weights_ignore_classes_the_labels_almost_never_contain():
+    # A class at 0.005 voxels per frame (the zero-label trailer) weighs about
+    # 2000 times one at 10 voxels and would take nearly all the weight.
+    counts = [1e5, 1e3, 10, 0.005, 0]
+    unfloored = effective_number_weights(counts, beta=0.999)
+    assert unfloored[3] > 1000 * unfloored[2]
+    assert unfloored[3] > 0.9 * unfloored.sum()
+
+    w = effective_number_weights(counts, beta=0.999, min_count=1.0)
+    assert w[3] == 0 and w[4] == 0
+    # The classes that stay are weighted exactly as if the rare ones were absent.
+    np.testing.assert_allclose(w[:3], effective_number_weights(counts[:3], beta=0.999))
+    np.testing.assert_allclose(w[:3].mean(), 1.0)
+    # A class exactly at the floor stays.
+    assert effective_number_weights([5.0, 1.0], 0.999, min_count=1.0)[1] > 0
 
 
 def test_weighted_ce_matches_torch_and_skips_zero_weight_samples():

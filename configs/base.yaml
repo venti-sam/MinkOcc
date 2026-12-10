@@ -30,8 +30,14 @@ data:
     bev_flip_x_prob: 0.0
     bev_flip_y_prob: 0.5
 
+# The class list is Occ3D-nuScenes' (18 classes, "free" last). Another dataset sets its own
+# in an experiment config, which replaces the lists as a whole (see docs/data.md, "Classes"):
+#   classes:
+#     names: [car, road, building, free]   # occupied classes, then "free"
+#     movable: [car]                       # classes that can move
+#     prompts: {car: [car, van], road: [road], building: [building], sky: [sky]}
+
 model:
-  num_classes: 18
   sparse_backend: torch
   image:
     backbone: timm                  # any timm model (name); "resnet" = torchvision ResNet-`depth` (ablations/resnet50.yaml)
@@ -39,7 +45,8 @@ model:
     pretrained: default             # the published weights (downloaded once); a checkpoint path; "" = random init
     frozen: false                   # true: the pretrained weights stay fixed, only the pyramid and FPN train
     fpn_channels: 128
-    checkpointing: true
+    checkpointing: true             # recompute the ViT blocks in the backward pass: less memory, slower
+    drop_path: 0.1                  # stochastic depth of the ViT blocks (ViTDet, ViT-B); 0 for a ResNet
   voxel:
     feat_channels: [32, 32]
     fusion_mid_channels: 64         # point fusion only (fusion.type: point)
@@ -59,6 +66,10 @@ model:
     level: 1                        # FPN stride 8
     bins: [1.0, 61.0, 0.5]          # metres: min, max, step
     mid_channels: 128
+    from_targets: false             # also learn from the accumulated LiDAR target's nearest voxel per pixel
+  depth_cue:
+    strides: []                     # decoder levels that see the depth head's reading of each voxel; 1 = final (ablations/depth_cue.yaml)
+    hidden: 32
   backbone:
     in_planes: 32
     planes: [64, 128, 256, 512]
@@ -69,6 +80,8 @@ model:
     upsample_kernels: [4, 4, 2]
     head_hidden: 36
     max_train_voxels: 120000        # per frame, training only: bounds memory before the decoder has learned to prune
+    keep_recall: []                 # per intermediate level (3.2, 1.6, 0.8 m): target-voxel share to keep, sets the keep threshold
+    keep_momentum: 0.98             # (ablations/keep_recall.yaml: [0.995, 0.99, 0.98])
   bottleneck:
     type: transformer               # every cell of one decoder level is a token; "none" = sparse convolutions only
     stride: 8                       # 25 x 25 x 2 = 1250 tokens on the Occ3D grid
@@ -102,14 +115,17 @@ loss:
   class_weights:
     type: effective_number          # gap #14
     beta: 0.999                     # on mean voxels per frame; see docs/training.md
+    min_count: 1.0                  # classes rarer than this (voxels per frame) get weight 0
 
 train:
   epochs: 30
-  optimizer: adam                   # paper: Adam, lr 1e-4, cosine
+  optimizer: adamw                  # paper: Adam without weight decay (ablations/paper_optimizer.yaml)
   lr: 1.0e-4
-  backbone_lr_mult: 0.1             # the pretrained image backbone trains at lr x this
-  weight_decay: 0.0
-  warmup_iters: 200
+  backbone_lr_mult: 0.5             # the pretrained image backbone's top block trains at lr x this
+  layer_decay: 0.7                  # each ViT block below at 0.7 x the one above (ViTDet); 1.0 for a ResNet
+  weight_decay: 0.05                # none on biases, norms and the ViT's tokens
+  accumulate: 1                     # batches per optimizer step (gradients summed)
+  warmup_iters: 1000                # attention layers trained from scratch want a gentle start
   warmup_ratio: 0.1
   min_lr_ratio: 1.0e-3
   amp: true                         # mixed precision: without it the ViT makes a training step 2.2x slower

@@ -7,7 +7,7 @@ import copy
 import torch
 from torch import nn
 
-from ..constants import FREE_LABEL, IGNORE_LABEL
+from ..constants import IGNORE_LABEL
 
 
 class EMATeacher:
@@ -45,7 +45,7 @@ class EMATeacher:
         self.model.eval()
         out = self.model(batch)
         prob, label = out.logits.float().softmax(dim=1).max(dim=1)
-        keep = (prob >= threshold) & (label != FREE_LABEL)
+        keep = (prob >= threshold) & (label != out.logits.shape[1] - 1)  # the last class is free
         c = out.coords
         size = torch.tensor(shape, device=c.device)
         keep &= ((c[:, 1:] >= 0) & (c[:, 1:] < size)).all(dim=1)

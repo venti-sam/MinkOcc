@@ -125,6 +125,8 @@ class _Timm(nn.Module):
         kwargs = {}
         if cfg.pretrained and not published:
             kwargs["checkpoint_path"] = cfg.pretrained
+        if cfg.drop_path:
+            kwargs["drop_path_rate"] = cfg.drop_path
         self.body = timm.create_model(cfg.name, pretrained=published, num_classes=0, **kwargs)
         info = list(self.body.feature_info)
         reductions = [int(i["reduction"]) for i in info]

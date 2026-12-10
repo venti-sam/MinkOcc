@@ -16,7 +16,6 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from ..config import Config
-from ..constants import FREE_LABEL
 from ..data import NuScenesOccDataset, collate, move_to_device
 from ..engine.distributed import DistInfo, all_reduce_sum, unwrap
 from ..models.minkocc import dense_prediction
@@ -55,8 +54,8 @@ class _Scores:
 
     def __init__(self, cfg: Config, grid, rayiou: bool):
         self.cfg, self.grid = cfg, grid
-        self.metrics = OccupancyMetrics(use_camera_mask=cfg.eval.use_camera_mask)
-        self.ray = RayIoU(grid) if rayiou else None
+        self.metrics = OccupancyMetrics(cfg.classes, cfg.eval.use_camera_mask)
+        self.ray = RayIoU(grid, cfg.classes) if rayiou else None
 
     def update(self, pred: torch.Tensor, batch: dict, origins: list) -> None:
         self.metrics.update(pred, batch["occ3d_semantics"], batch["occ3d_mask_camera"])
@@ -66,20 +65,22 @@ class _Scores:
             gt = batch["occ3d_semantics"][b]
             if self.cfg.eval.rayiou_legacy_gt_camera_mask:
                 gt = torch.where(
-                    batch["occ3d_mask_camera"][b].bool(), gt, torch.full_like(gt, FREE_LABEL)
+                    batch["occ3d_mask_camera"][b].bool(),
+                    gt,
+                    torch.full_like(gt, self.cfg.classes.free_label),
                 )
             self.ray.update(pred[b], gt, origin)
 
     def compute(self, device: torch.device, info: DistInfo) -> dict:
         confusion = all_reduce_sum(self.metrics.confusion.to(device), info)
         frames = all_reduce_sum(torch.tensor([self.metrics.num_frames], device=device), info)
-        total = OccupancyMetrics(use_camera_mask=self.cfg.eval.use_camera_mask)
+        total = OccupancyMetrics(self.cfg.classes, self.cfg.eval.use_camera_mask)
         total.merge(confusion, int(frames.item()))
         result = total.compute()
         if self.ray is not None:
             counts = all_reduce_sum(self.ray.counts.to(device), info)
             ray_frames = all_reduce_sum(torch.tensor([self.ray.num_frames], device=device), info)
-            ray_total = RayIoU(self.grid)
+            ray_total = RayIoU(self.grid, self.cfg.classes)
             ray_total.merge(counts, int(ray_frames.item()))
             result.update({k: v for k, v in ray_total.compute().items() if k != "num_frames"})
         return result
@@ -121,7 +122,7 @@ def evaluate(
     if cfg.eval.neural_map.enabled:
         for source in cfg.eval.neural_map.variance_from:
             fusions[source] = _Fused(
-                SequenceFusion(net.grid, cfg.eval.neural_map, device, source),
+                SequenceFusion(net.grid, cfg.eval.neural_map, device, source, classes=cfg.classes),
                 _Scores(cfg, net.grid, cfg.eval.rayiou),
                 torch.zeros(2, dtype=torch.float64, device=device),  # unknown, scored voxels
             )

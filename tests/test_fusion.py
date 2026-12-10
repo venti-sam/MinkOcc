@@ -14,6 +14,7 @@ from minkocc.models.fusion import (
     CameraContext,
     CameraFusionLayer,
     DeformableCameraAttention,
+    DepthCue,
     depth_bin_centres,
     depth_cues,
 )
@@ -105,6 +106,56 @@ def test_depth_cues_split_surface_and_front():
     assert ((s >= 0) & (f >= 0) & (s + f <= 1 + 1e-5)).all()
 
 
+def _depth_context(surface_idx, bins=(1.0, 31.0, 0.1)):
+    """One forward camera that sees a flat surface in the bin ``surface_idx`` everywhere."""
+    cfg = DepthConfig(bins=bins)
+    centres = depth_bin_centres(cfg)
+    prob = torch.zeros(1, len(centres), H // 8, W // 8)
+    prob[:, surface_idx] = 1.0
+    return CameraContext(
+        [], _img_from_grid(FORWARD)[None], (H, W), prob, centres, float(cfg.bins[2])
+    )
+
+
+def test_depth_cue_tells_surface_front_and_behind():
+    grid = GridSpec((-20.0, -20.0, -5.0), 0.4, (100, 100, 25))
+    # Voxels on the optical axis at 10.2 m, and one behind the camera. The surface bin
+    # 92 holds [10.2, 10.3) m: inside the voxel that spans 10.0 to 10.4 m.
+    coords = torch.tensor([[0, 75, 50, 12], [0, 25, 50, 12]])
+    cue = DepthCue(4, grid, 8)
+    got = {}
+    for name, idx in (("inside", 92), ("occluder", 40), ("beyond", 150)):
+        got[name] = cue.cues(coords, 1, _depth_context(idx))
+    # columns: cameras / 2, mean p_surface, mean p_front, mean p_behind, max p_surface, max p_behind
+    assert got["inside"][0].tolist() == pytest.approx([0.5, 1, 0, 0, 1, 0], abs=1e-4)
+    assert got["occluder"][0].tolist() == pytest.approx([0.5, 0, 1, 0, 0, 0], abs=1e-4)
+    assert got["beyond"][0].tolist() == pytest.approx([0.5, 0, 0, 1, 0, 1], abs=1e-4)
+    assert (got["inside"][1] == 0).all()  # no camera sees the voxel behind the camera
+    # A coarser voxel spans more of the ray: the occluder at 5 m is still in front of it.
+    wide = cue.cues(torch.tensor([[0, 72, 48, 12]]), 4, _depth_context(40))
+    assert wide[0, 2] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_depth_cue_starts_at_zero_and_trains():
+    grid = GridSpec((-20.0, -20.0, -5.0), 0.4, (100, 100, 25))
+    coords = torch.tensor([[0, 75, 50, 12], [0, 70, 52, 12]])
+    x = SparseTensor(coords, torch.randn(2, 4), 1, 1)
+    ctx = _depth_context(92)
+    cue = DepthCue(4, grid, 8)
+    torch.testing.assert_close(cue(x, ctx).feats, x.feats)  # the identity at the start
+    torch.testing.assert_close(cue(x, None).feats, x.feats)  # and without cameras
+    out = cue(x, ctx)
+    out.feats.sum().backward()
+    assert cue.mlp[-1].weight.grad.abs().sum() > 0
+    # Gradients reach the depth distribution too.
+    prob = ctx.depth_prob.clone().requires_grad_(True)
+    ctx = CameraContext([], ctx.img_from_grid, ctx.image_hw, prob, ctx.depth_centres, 0.1)
+    with torch.no_grad():
+        cue.mlp[-1].weight.normal_()
+    cue(x, ctx).feats.sum().backward()
+    assert prob.grad.abs().sum() > 0
+
+
 def test_lidar_depth_map_keeps_the_nearest_return():
     m = _img_from_grid(FORWARD).numpy()
     ray = np.array([10.0, 1.0, 0.5])
@@ -156,7 +207,7 @@ def test_dataset_depth_targets_and_gradients(synthetic_root):
     batch = collate([ds[0], ds[1]])
     model = MinkOcc(cfg).train()
     phase = PhaseConfig(occ3d=True, lidar=False, render=False)
-    targets = build_targets(batch, phase)
+    targets = build_targets(batch, phase, free_label=cfg.classes.free_label)
     out = model(batch, occupied_target=targets.occupied)
     assert out.depth_logits.shape[-2:] == target.shape[-2:]
     losses = Objective(cfg, GRID, None)(out, batch, targets, phase)
@@ -179,3 +230,15 @@ def test_point_fusion_without_depth_still_builds(synthetic_root):
     assert model.input_fusion is None and model.depth_head is None and model.final_fusion is None
     out = model(collate([sample]))
     assert out.depth_logits is None
+
+
+def test_depth_targets_from_the_accumulated_lidar_target(lidar_targets):
+    plain = make_test_config(lidar_targets)
+    both = make_test_config(lidar_targets, **{"model.depth.from_targets": True})
+    a = NuScenesOccDataset(plain, "train", augment=False)[0]["depth_target"]
+    b = NuScenesOccDataset(both, "train", augment=False)[0]["depth_target"]
+    assert (b > 0).sum() >= (a > 0).sum()
+    assert np.array_equal(b[a > 0], a[a > 0])  # the keyframe's own returns win
+    # The target's occupied voxels never lie in front of the first surface seen.
+    both_only = (a == 0) & (b > 0)
+    assert both_only.sum() == 0 or b[both_only].min() > 1.0

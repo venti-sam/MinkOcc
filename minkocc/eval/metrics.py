@@ -15,18 +15,14 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ..constants import FREE_LABEL, NUM_CLASSES, OCC3D_CLASSES
+from ..taxonomy import OCC3D, Taxonomy
 
 
 class OccupancyMetrics:
-    def __init__(
-        self,
-        num_classes: int = NUM_CLASSES,
-        free_label: int = FREE_LABEL,
-        use_camera_mask: bool = True,
-    ):
-        self.num_classes = num_classes
-        self.free_label = free_label
+    def __init__(self, classes: Taxonomy = OCC3D, use_camera_mask: bool = True):
+        self.classes = classes
+        num_classes = self.num_classes = classes.num_classes
+        self.free_label = classes.free_label
         self.use_camera_mask = use_camera_mask
         self.confusion = torch.zeros((num_classes, num_classes), dtype=torch.float64)
         self.num_frames = 0
@@ -77,11 +73,7 @@ class OccupancyMetrics:
     def compute(self) -> dict:
         iou = self.per_class_iou()
         occupied = [i for i in range(self.num_classes) if i != self.free_label]
-        names = (
-            OCC3D_CLASSES
-            if self.num_classes == len(OCC3D_CLASSES)
-            else [str(i) for i in range(self.num_classes)]
-        )
+        names = self.classes.names
         return {
             "mIoU": float(np.nanmean(iou[occupied])) * 100.0,
             "geometry_IoU": self.geometry_iou() * 100.0,

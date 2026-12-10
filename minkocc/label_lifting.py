@@ -40,27 +40,18 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .constants import FREE_LABEL, IGNORE_LABEL, OCC3D_CLASSES
+from .constants import IGNORE_LABEL
 from .geometry import GridSpec
-
-NUM_VOTE_CLASSES = FREE_LABEL  # Occ3D classes 0-16 (a LiDAR point is never free)
-
-MOVABLE_CLASSES: tuple[str, ...] = (
-    "bicycle",
-    "bus",
-    "car",
-    "construction_vehicle",
-    "motorcycle",
-    "pedestrian",
-    "trailer",
-    "truck",
-)
-MOVABLE = np.zeros(NUM_VOTE_CLASSES, dtype=bool)
-MOVABLE[[OCC3D_CLASSES.index(c) for c in MOVABLE_CLASSES]] = True
+from .taxonomy import OCC3D, Taxonomy
 
 
 @dataclass
 class VoteConfig:
+    # The classes a point can vote for (ids 0 .. num_classes - 1; a LiDAR point is
+    # never free) and which of them are movable. Defaults: Occ3D's list; use
+    # :meth:`for_classes` for the run's own (``classes:`` in the config).
+    num_classes: int = OCC3D.num_occupied
+    movable: tuple[int, ...] = tuple(int(i) for i in np.flatnonzero(OCC3D.movable_mask()))
     window: int = 0  # keyframes on each side whose cameras vote for a point; 0 = whole scene
     min_depth: float = 1.0  # metres in front of the camera
     max_depth: float = 50.0  # farther points do not vote (small, unreliable masks)
@@ -91,6 +82,20 @@ class VoteConfig:
     parked_min_support: int = 3
     parked_tol: float = 0.5  # metres (+ range_tol_ratio * range) around the point's range
 
+    @classmethod
+    def for_classes(cls, classes: Taxonomy, **kwargs) -> VoteConfig:
+        return cls(
+            num_classes=classes.num_occupied,
+            movable=tuple(int(i) for i in np.flatnonzero(classes.movable_mask())),
+            **kwargs,
+        )
+
+    def movable_mask(self) -> np.ndarray:
+        """(num_classes,) bool."""
+        mask = np.zeros(self.num_classes, dtype=bool)
+        mask[list(self.movable)] = True
+        return mask
+
 
 @dataclass
 class CameraView:
@@ -99,7 +104,7 @@ class CameraView:
     img_from_scene: (
         torch.Tensor
     )  # (4, 4) scene frame -> [u z, v z, z, 1], pixel centres at integers
-    label: torch.Tensor  # (H, W) uint8: Occ3D class 0-16, 254 sky, 255 no label
+    label: torch.Tensor  # (H, W) uint8: a class id, 254 sky, 255 no label
     conf: torch.Tensor  # (H, W) float32 in [0, 1]
     edge: torch.Tensor  # (H, W) bool: a different label in the 3x3 neighbourhood
 
@@ -159,7 +164,7 @@ def view_votes(
     idx, u, v = idx[visible], u[visible], v[visible]
     label = view.label[v, u].long()
     conf = view.conf[v, u] * torch.where(view.edge[v, u], cfg.edge_weight, 1.0)
-    keep = (label < NUM_VOTE_CLASSES) & (conf > 0)
+    keep = (label < cfg.num_classes) & (conf > 0)
     return idx[keep], label[keep], conf[keep]
 
 
@@ -221,8 +226,8 @@ def _add_votes(hist: torch.Tensor, idx, label, conf) -> None:
 def own_frame_votes(
     points: torch.Tensor, views: Sequence[CameraView | None], cfg: VoteConfig
 ) -> torch.Tensor:
-    """(N, 17) votes for one keyframe's points from that keyframe's cameras."""
-    hist = torch.zeros(len(points), NUM_VOTE_CLASSES, device=points.device)
+    """(N, num_classes) votes for one keyframe's points from that keyframe's cameras."""
+    hist = torch.zeros(len(points), cfg.num_classes, device=points.device)
     for view in views:
         if view is not None:
             _add_votes(hist, *view_votes(points, view, points, cfg))
@@ -237,7 +242,7 @@ def scene_votes(
     cfg: VoteConfig,
     range_images: Sequence[RangeImage] | None = None,
 ) -> torch.Tensor:
-    """(M, 17) votes for the static points of a scene from every keyframe's cameras.
+    """(M, num_classes) votes for the static points of a scene from every keyframe's cameras.
 
     Args:
         points: (M, 3) static points of all keyframes, scene frame.
@@ -247,7 +252,7 @@ def scene_votes(
             occlude at that keyframe only.
         range_images: per keyframe, its LiDAR range image (``cfg.range_test``).
     """
-    hist = torch.zeros(len(points), NUM_VOTE_CLASSES, device=points.device)
+    hist = torch.zeros(len(points), cfg.num_classes, device=points.device)
     all_idx = torch.arange(len(points), device=points.device)
     for f, frame_views in enumerate(views):
         if all(v is None for v in frame_views):
@@ -267,12 +272,12 @@ def scene_votes(
     return hist
 
 
-def movable_points(votes: torch.Tensor | np.ndarray) -> np.ndarray:
+def movable_points(votes: torch.Tensor | np.ndarray, cfg: VoteConfig) -> np.ndarray:
     """(N,) bool: points whose winning vote is a movable class."""
     votes = torch.as_tensor(votes)
     best = votes.argmax(dim=1).cpu().numpy()
     has = (votes.sum(dim=1) > 0).cpu().numpy()
-    return MOVABLE[best] & has
+    return cfg.movable_mask()[best] & has
 
 
 def spread_movable(
@@ -397,7 +402,7 @@ def lift_scene(
         origin: (3,) global position of the scene frame's origin (keeps float32
             coordinates small).
 
-    Returns one (N_f, 17) float32 vote array per keyframe, aligned with
+    Returns one (N_f, num_classes) float32 vote array per keyframe, aligned with
     ``Frame.points``: dynamic points keep their own-frame votes, static points
     get the scene votes.
     """
@@ -414,7 +419,7 @@ def lift_scene(
     if semantic_dynamics:
         for f, h in zip(frames, own):
             voted = (h.sum(dim=1) > 0).cpu().numpy()
-            f.movable = spread_movable(f.points, movable_points(h), voted, cfg.movable_radius)
+            f.movable = spread_movable(f.points, movable_points(h, cfg), voted, cfg.movable_radius)
         if cfg.parked_min_support > 0:
             parked = parked_points(pts, [f.movable for f in frames], ranges, cfg)
             for f, p in zip(frames, parked):
@@ -459,7 +464,9 @@ def frame_views(info: dict, cfg, origin: np.ndarray, device="cpu") -> list[Camer
     global_from_scene = make_pose(np.eye(3), np.asarray(origin, dtype=np.float64))
     views: list[CameraView | None] = []
     for cam in dcfg.cameras:
-        loaded = load_label_map(sup2d_path(dcfg, info, cam), dcfg.sup2d_label_space, hw)
+        loaded = load_label_map(
+            sup2d_path(dcfg, info, cam), dcfg.sup2d_label_space, hw, cfg.classes
+        )
         if loaded is None:
             views.append(None)
             continue

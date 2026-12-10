@@ -36,7 +36,7 @@ import numpy as np
 from tqdm import tqdm
 
 from minkocc.config import load_config
-from minkocc.constants import OCC3D_CLASSES, STATE_FREE, STATE_OCCUPIED
+from minkocc.constants import STATE_FREE, STATE_OCCUPIED
 from minkocc.data import grid_spec_from_config, labelled_mask, load_infos, load_or_create_split
 from minkocc.label_lifting import VoteConfig, frame_views, lift_scene
 from minkocc.lidar_accumulation import AccumulationConfig, build_target, make_frame
@@ -115,7 +115,8 @@ def main() -> None:
         ghost_passes=ghost,
         mover_shadow=shadow,
     )
-    vote_cfg = VoteConfig(
+    vote_cfg = VoteConfig.for_classes(
+        cfg.classes,
         window=args.vote_window,
         max_depth=args.vote_max_depth,
         min_votes=args.min_votes,
@@ -134,7 +135,7 @@ def main() -> None:
         scenes[info["scene_name"]].append(i)
     names = sorted(scenes)[args.shard :: args.num_shards]
 
-    stats, class_hist, labelled_share = [], np.zeros(len(OCC3D_CLASSES) - 1), []
+    stats, class_hist, labelled_share = [], np.zeros(cfg.classes.num_occupied), []
     movable_count = parked_count = 0
     for name in tqdm(names, desc=f"scenes (shard {args.shard}/{args.num_shards})"):
         idx = scenes[name]
@@ -200,7 +201,7 @@ def main() -> None:
     if labelled_share:
         print(f"occupied voxels with a voted class: {np.mean(labelled_share):.1%}")
         share = class_hist / max(class_hist.sum(), 1)
-        for name, p in sorted(zip(OCC3D_CLASSES, share), key=lambda x: -x[1]):
+        for name, p in sorted(zip(cfg.classes.names, share), key=lambda x: -x[1]):
             print(f"  {name:<22}{p:7.2%}")
 
 

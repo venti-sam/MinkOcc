@@ -26,9 +26,14 @@ def test_forward_backward_all_losses(synthetic_root):
     cfg, model, batch = _setup(synthetic_root)
     model.train()
     phase = PhaseConfig(occ3d=True, lidar=True, render=True)
-    targets = build_targets(batch, phase, cfg.data.ignore_unobserved)
+    targets = build_targets(
+        batch, phase, cfg.data.ignore_unobserved, free_label=cfg.classes.free_label
+    )
     out = model(batch, occupied_target=targets.occupied)
-    assert out.coords.shape[1] == 4 and out.logits.shape == (len(out.coords), cfg.model.num_classes)
+    assert out.coords.shape[1] == 4 and out.logits.shape == (
+        len(out.coords),
+        cfg.classes.num_classes,
+    )
     assert set(out.coords[:, 0].tolist()) <= {0, 1}
     # Training keeps target voxels alive through the intermediate levels, so the
     # last level scores all of them (it prunes by prediction only, as in
@@ -67,7 +72,12 @@ def test_training_caps_the_voxels_an_untrained_decoder_keeps(synthetic_root):
     for cls in [*model.decoder.cls, model.decoder.final_cls]:  # the unlucky draw: all occupied
         torch.nn.init.constant_(cls.weight, 0.0)
         torch.nn.init.constant_(cls.bias, 1.0)
-    targets = build_targets(batch, PhaseConfig(occ3d=True), cfg.data.ignore_unobserved)
+    targets = build_targets(
+        batch,
+        PhaseConfig(occ3d=True),
+        cfg.data.ignore_unobserved,
+        free_label=cfg.classes.free_label,
+    )
     # Per frame, at full resolution. At stride 2 the room is a quarter of it,
     # which is half of the target voxels there (the batch has 2 frames).
     cap = int(pool_grid(targets.occupied, 2).sum())
@@ -94,7 +104,7 @@ def test_training_caps_the_voxels_an_untrained_decoder_keeps(synthetic_root):
 def test_render_loss_alone_reaches_the_semantic_head(synthetic_root):
     cfg, model, batch = _setup(synthetic_root)
     phase = PhaseConfig(occ3d=False, lidar=False, render=True)
-    targets = build_targets(batch, phase)
+    targets = build_targets(batch, phase, free_label=cfg.classes.free_label)
     out = model(batch, occupied_target=targets.occupied)
     losses = Objective(cfg, GRID, None)(out, batch, targets, phase)
     # No 3D targets: CE is zero; BCE only pushes out-of-grid voxels to empty.

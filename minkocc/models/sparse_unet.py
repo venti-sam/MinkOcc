@@ -109,6 +109,10 @@ class DecoderOutput:
     levels: list[DecoderLevel]
 
 
+MIN_POSITIVES = 20  # target voxels a level needs in a batch to update its keep threshold
+KEEP_FLOOR = -8.0  # the lowest keep threshold (logit)
+
+
 def _highest(keep: torch.Tensor, logits: torch.Tensor, limit: int) -> torch.Tensor:
     """``keep`` cut down to its ``limit`` highest logits (unchanged if it has fewer)."""
     if limit <= 0:
@@ -129,6 +133,12 @@ class GenerativeDecoder(nn.Module):
         of its level and makes that level dense.
     window_attention: optional {stride: module} of voxel self-attention,
         applied to that level's voxels first.
+    depth_cues: optional {stride: module} adding the depth head's reading of
+        each voxel just before its occupancy classifier (stride 1: the final
+        level). Applied after the fusers.
+
+    ``cfg.keep_recall`` makes the keep thresholds of the intermediate levels
+    learned: see :meth:`_track`.
     """
 
     def __init__(
@@ -138,6 +148,7 @@ class GenerativeDecoder(nn.Module):
         fusers: dict[int, nn.Module] | None = None,
         bottleneck: nn.Module | None = None,
         window_attention: dict[int, nn.Module] | None = None,
+        depth_cues: dict[int, nn.Module] | None = None,
     ):
         super().__init__()
         self.fusers = nn.ModuleDict({str(s): m for s, m in (fusers or {}).items()})
@@ -145,6 +156,7 @@ class GenerativeDecoder(nn.Module):
         self.window_attention = nn.ModuleDict(
             {str(s): m for s, m in (window_attention or {}).items()}
         )
+        self.depth_cues = nn.ModuleDict({str(s): m for s, m in (depth_cues or {}).items()})
         n = len(in_channels)
         if len(cfg.upsample_kernels) != n - 1:
             raise ValueError("need one upsample kernel per decoder level")
@@ -157,6 +169,12 @@ class GenerativeDecoder(nn.Module):
         self.final_cls = SparseLinear(cfg.out_channels, 1)
         self.out_channels = cfg.out_channels
         self.max_train_voxels = cfg.max_train_voxels
+        self.keep_recall = tuple(cfg.keep_recall)
+        self.keep_momentum = cfg.keep_momentum
+        # Logit above which each intermediate level keeps a voxel (deepest
+        # first). Zero is the usual p = 0.5; the buffer is part of the
+        # checkpoint, so inference prunes exactly like training did.
+        self.register_buffer("keep_threshold", torch.zeros(n - 1))
 
     @staticmethod
     def _prune(
@@ -169,6 +187,28 @@ class GenerativeDecoder(nn.Module):
         if fallback is not None and bool(fallback.any()):
             return x.prune(fallback)
         return x
+
+    @torch.no_grad()
+    def _track(self, idx: int, logits: torch.Tensor, target: torch.Tensor) -> None:
+        """Move level ``idx``'s keep threshold towards the logit that only
+        ``1 - recall`` of the target-occupied voxels fall below.
+
+        The occupancy loss puts the cut at p = 0.5, as if a dropped and a kept
+        voxel cost the same. At a coarse level a dropped cell loses everything
+        inside it, a spurious one is pruned a level down. The target voxels
+        are always kept in training, so every one of them is a candidate here
+        whatever the levels above decided. The threshold only ever lowers the
+        cut (at most to logit 0, at least ``KEEP_FLOOR``).
+        """
+        recall = self.keep_recall[idx] if self.keep_recall else 0.0
+        if not recall:
+            return
+        pos = logits.detach().float()[target]
+        if pos.numel() < MIN_POSITIVES:
+            return
+        q = torch.quantile(pos, 1.0 - recall).clamp(min=KEEP_FLOOR, max=0.0)
+        m = self.keep_momentum
+        self.keep_threshold[idx] = m * self.keep_threshold[idx] + (1.0 - m) * q
 
     def _limit(self, x: SparseTensor) -> int:
         """Most voxels training keeps at this level, or 0 for no limit.
@@ -201,15 +241,19 @@ class GenerativeDecoder(nn.Module):
                 out, empty = self.bottleneck(out, context)
             elif context is not None and str(out.stride) in self.fusers:
                 out = self.fusers[str(out.stride)](out, context)
+            if str(out.stride) in self.depth_cues:
+                out = self.depth_cues[str(out.stride)](out, context)
             logits = self.cls[idx](out).feats[:, 0]
             if empty is not None:
                 logits = logits + self.bottleneck.empty_logit.to(logits.dtype) * empty
             levels.append(DecoderLevel(out.coords, out.stride, logits))
-            keep = logits.detach() > 0
+            threshold = self.keep_threshold[idx]
+            keep = logits.detach().float() > threshold
             limit = self._limit(out)
             if self.training and keep_fn is not None:
                 # The target voxels always stay; the limit cuts the others.
                 target = keep_fn(out.coords, out.stride)
+                self._track(idx, logits, target)
                 if limit:
                     keep = _highest(keep & ~target, logits, limit - int(target.sum()))
                 keep = keep | target
@@ -217,6 +261,8 @@ class GenerativeDecoder(nn.Module):
                 keep = _highest(keep, logits, limit)
             out = self._prune(out, keep, None if empty is None else ~empty)
         out = self.final(out)
+        if "1" in self.depth_cues:
+            out = self.depth_cues["1"](out, context)
         logits = self.final_cls(out).feats[:, 0]
         levels.append(DecoderLevel(out.coords, out.stride, logits))
         keep = logits.detach() > 0

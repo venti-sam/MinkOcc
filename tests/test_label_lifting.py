@@ -62,7 +62,7 @@ def test_voxel_semantics_takes_the_confident_majority():
     sem = voxel_semantics(pts, votes, GRID, occupied, VoteConfig(min_purity=0.6))
     assert sem[10, 10, 5] == CAR
     assert sem[20, 20, 5] == IGNORE_LABEL and sem[30, 30, 5] == IGNORE_LABEL
-    assert movable_points(votes).tolist() == [True] * 3 + [False, True, False, False]
+    assert movable_points(votes, VoteConfig()).tolist() == [True] * 3 + [False, True, False, False]
 
 
 def _scan(sem, seed=0):

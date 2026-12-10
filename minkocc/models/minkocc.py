@@ -17,6 +17,11 @@ Attention among voxels (:mod:`minkocc.models.voxel_transformer`):
 self-attention over it (it then carries that level's camera attention too),
 and ``model.window_attention`` adds windowed self-attention to finer levels.
 
+``model.depth_cue`` adds what the depth head says about each voxel (surface
+inside it, in front, behind) before the keep-or-drop decision of the chosen
+decoder levels, and ``model.decoder.keep_recall`` sets those decisions'
+thresholds from the target voxels instead of p = 0.5.
+
 With ``model.confidence`` a second head predicts, per voxel, the probability
 that its class is right. :mod:`minkocc.neural_map` fuses frames with it.
 """
@@ -30,7 +35,6 @@ import torch
 from torch import nn
 
 from ..config import Config
-from ..constants import FREE_LABEL
 from ..data.dataset import grid_spec_from_config
 from ..sparse import SparseLinear, SparseSoftplus, SparseTensor, set_backend
 from ..targets import PooledOccupancy
@@ -38,6 +42,7 @@ from .fusion import (
     CameraContext,
     CameraFusionLayer,
     DeformableCameraAttention,
+    DepthCue,
     DepthHead,
     depth_bin_centres,
 )
@@ -50,7 +55,7 @@ from .voxel_transformer import DenseBottleneck, WindowAttention
 @dataclass
 class OccOutput:
     coords: torch.Tensor  # (N, 4) [batch, i, j, k] grid indices of predicted voxels
-    logits: torch.Tensor  # (N, num_classes) semantic logits (class 17 = free)
+    logits: torch.Tensor  # (N, num_classes) semantic logits (the last class is free)
     occ_logits: torch.Tensor  # (N,) final-level occupancy logits
     levels: list[DecoderLevel]  # occupancy logits at every decoder level (for BCE)
     batch_size: int
@@ -63,7 +68,7 @@ class MinkOcc(nn.Module):
         super().__init__()
         set_backend(cfg.model.sparse_backend)
         self.grid = grid_spec_from_config(cfg)
-        self.num_classes = cfg.model.num_classes
+        self.num_classes = cfg.classes.num_classes
         mcfg = cfg.model
         point_dims = 4 + (1 if cfg.data.num_sweeps > 1 else 0)
         use_image = mcfg.voxel.use_image
@@ -118,7 +123,15 @@ class MinkOcc(nn.Module):
             s: WindowAttention(channels(s), self.grid, mcfg.window_attention)
             for s in mcfg.window_attention.strides
         }
-        self.decoder = GenerativeDecoder(enc_ch, mcfg.decoder, fusers, bottleneck, windows)
+        cues = {
+            s: DepthCue(
+                channels(s) if s > 1 else mcfg.decoder.out_channels,
+                self.grid,
+                mcfg.depth_cue.hidden,
+            )
+            for s in mcfg.depth_cue.strides
+        }
+        self.decoder = GenerativeDecoder(enc_ch, mcfg.decoder, fusers, bottleneck, windows, cues)
         self.final_fusion = None
         head_in = mcfg.decoder.out_channels
         if deformable and mcfg.fusion.final:
@@ -193,7 +206,10 @@ class MinkOcc(nn.Module):
 
 def dense_prediction(out: OccOutput, shape) -> torch.Tensor:
     grid = torch.full(
-        (out.batch_size, *shape), FREE_LABEL, dtype=torch.uint8, device=out.logits.device
+        (out.batch_size, *shape),
+        out.logits.shape[1] - 1,  # the last class is free
+        dtype=torch.uint8,
+        device=out.logits.device,
     )
     labels = out.logits.argmax(dim=1).to(torch.uint8)
     c = out.coords

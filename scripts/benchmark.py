@@ -198,6 +198,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_intermixed_args(argv)
     cfg = load_config(args.config, [*args.overrides, "model.image.pretrained=''"])
+    if cfg.classes.names != OCC3D_CLASSES:
+        raise SystemExit(
+            "the synthetic scene uses Occ3D's classes: run it with the default `classes`"
+        )
     device = torch.device(args.device)
     amp = torch.float16 if cfg.train.amp and device.type == "cuda" else None
     torch.manual_seed(0)
@@ -251,7 +255,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"  of which images:      {timed(encode_images, args.steps, device)[0]:7.1f} ms")
     with torch.no_grad(), autocast():
         out = model(one)
-    fusion = SequenceFusion(model.grid, cfg.eval.neural_map, device)
+    fusion = SequenceFusion(model.grid, cfg.eval.neural_map, device, classes=cfg.classes)
     ms, _ = timed(lambda: fusion.step(out, one), args.steps, device)
     print(f"neural map, 1 frame:    {ms:7.1f} ms   map {tuple(fusion.map.shape)}")
     model.train()

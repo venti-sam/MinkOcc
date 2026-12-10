@@ -17,6 +17,7 @@ from typing import Any
 import yaml
 
 from .constants import CAMERA_NAMES
+from .taxonomy import Taxonomy
 
 VARIANCE_SOURCES = ("confidence", "class_prob")  # eval.neural_map.variance_from
 
@@ -94,6 +95,7 @@ class ImageEncoderConfig:
     fpn_channels: int = 128
     frozen_bn: bool = True
     checkpointing: bool = True
+    drop_path: float = 0.0  # stochastic depth of a timm ViT's blocks (ViTDet: 0.1 for ViT-B)
 
 
 @dataclass
@@ -137,6 +139,20 @@ class DepthConfig:
     level: int = 1  # FPN level of the depth head (stride 8)
     bins: tuple[float, float, float] = (1.0, 61.0, 0.5)  # min, max, step (metres)
     mid_channels: int = 128
+    # Also supervise the depth head with the nearest occupied voxel of the
+    # accumulated LiDAR target along each pixel, where the keyframe's own
+    # returns leave the cell empty (they thin out beyond 20 m). Training
+    # frames with a LiDAR target only; the keyframe's returns win.
+    from_targets: bool = False
+
+
+@dataclass
+class DepthCueConfig:
+    """What the depth head says about each voxel, before the keep-or-drop decision
+    (minkocc/models/fusion.py, DepthCue)."""
+
+    strides: tuple[int, ...] = ()  # decoder levels (1 = the final one); () = none
+    hidden: int = 32
 
 
 @dataclass
@@ -157,6 +173,14 @@ class DecoderConfig:
     # voxels first. It bounds memory when an untrained decoder keeps nearly
     # everything; a trained one keeps about half as many. 0: no limit.
     max_train_voxels: int = 120000
+    # Per intermediate level (deepest first, strides 8, 4, 2): the share of the
+    # target-occupied voxels the level must keep. Training tracks the logit
+    # below which only 1 - recall of them fall, and a level keeps the voxels
+    # above it (never above logit 0) in training and at inference. A cell
+    # dropped at a coarse level is lost for good, so those levels trade a few
+    # extra candidates for recall. 0: that level keeps logits above 0; (): all.
+    keep_recall: tuple[float, ...] = ()
+    keep_momentum: float = 0.98  # running average of the tracked logit, per step
 
 
 @dataclass
@@ -189,13 +213,13 @@ class WindowAttentionConfig:
 
 @dataclass
 class ModelConfig:
-    num_classes: int = 18
     image: ImageEncoderConfig = field(default_factory=ImageEncoderConfig)
     voxel: VoxelEncoderConfig = field(default_factory=VoxelEncoderConfig)
     backbone: SparseBackboneConfig = field(default_factory=SparseBackboneConfig)
     decoder: DecoderConfig = field(default_factory=DecoderConfig)
     fusion: FusionConfig = field(default_factory=FusionConfig)
     depth: DepthConfig = field(default_factory=DepthConfig)
+    depth_cue: DepthCueConfig = field(default_factory=DepthCueConfig)
     bottleneck: BottleneckConfig = field(default_factory=BottleneckConfig)
     window_attention: WindowAttentionConfig = field(default_factory=WindowAttentionConfig)
     # Per-voxel confidence head: the probability that the voxel's class is
@@ -220,6 +244,11 @@ class RenderConfig:
 class ClassWeightConfig:
     type: str = "effective_number"  # "none" or "effective_number"
     beta: float = 0.999
+    # Classes with fewer voxels per frame than this get weight 0. The formula
+    # grows without bound as a count goes to 0, so a class the labels almost
+    # never contain (zero-label: trailer, others) would take nearly all the
+    # weight, and its few voxels are noise.
+    min_count: float = 1.0
     counts_file: str = "data/nuscenes/minkocc/class_counts.json"
 
 
@@ -267,7 +296,11 @@ class TrainConfig:
     optimizer: str = "adam"  # "adam" or "adamw"
     lr: float = 1e-4
     backbone_lr_mult: float = 1.0  # learning rate of the pretrained image backbone, relative to lr
-    weight_decay: float = 0.0
+    # Each ViT block below the top trains at layer_decay x the rate of the one
+    # above it (BEiT, ViTDet); 1.0: one rate for the whole backbone.
+    layer_decay: float = 1.0
+    weight_decay: float = 0.0  # biases, norms and a ViT's tokens get none
+    accumulate: int = 1  # batches whose gradients are summed per optimizer step
     warmup_iters: int = 200
     warmup_ratio: float = 0.1
     min_lr_ratio: float = 1e-3
@@ -328,6 +361,7 @@ class EvalConfig:
 
 @dataclass
 class Config:
+    classes: Taxonomy = field(default_factory=Taxonomy)  # the class list; Occ3D-nuScenes by default
     grid: GridConfig = field(default_factory=GridConfig)
     data: DataConfig = field(default_factory=DataConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -493,6 +527,38 @@ def _validate(cfg: Config) -> None:
     lo, hi, step = m.depth.bins
     if m.depth.enabled and not (0 < lo < hi and step > 0):
         raise ValueError("model.depth.bins must be (min > 0, max > min, step > 0)")
+    if m.depth.from_targets and not m.depth.enabled:
+        raise ValueError("model.depth.from_targets needs model.depth.enabled")
+    if m.depth_cue.strides:
+        if not (m.depth.enabled and m.voxel.use_image and m.fusion.type == "deformable"):
+            raise ValueError("model.depth_cue needs the depth head and deformable fusion")
+        bad = set(m.depth_cue.strides) - ({1} | set(levels))
+        if bad or len(set(m.depth_cue.strides)) < len(m.depth_cue.strides):
+            raise ValueError(
+                f"model.depth_cue.strides must be distinct entries of {sorted({1} | set(levels))}"
+            )
+    d = m.decoder
+    if d.keep_recall:
+        if len(d.keep_recall) != len(d.upsample_kernels):
+            raise ValueError(
+                f"model.decoder.keep_recall needs one entry per intermediate level"
+                f" ({len(d.upsample_kernels)}), got {len(d.keep_recall)}"
+            )
+        if not all(0 <= r < 1 for r in d.keep_recall):
+            raise ValueError("model.decoder.keep_recall entries must be in [0, 1)")
+    if not 0 <= d.keep_momentum < 1:
+        raise ValueError("model.decoder.keep_momentum must be in [0, 1)")
+    if cfg.loss.class_weights.min_count < 0:
+        raise ValueError("loss.class_weights.min_count must be non-negative")
+    t = cfg.train
+    if t.accumulate < 1:
+        raise ValueError("train.accumulate must be at least 1")
+    if not 0 < t.layer_decay <= 1:
+        raise ValueError("train.layer_decay must be in (0, 1]")
+    if t.layer_decay < 1 and m.image.backbone != "timm":
+        raise ValueError("train.layer_decay needs a timm backbone (model.image.backbone=timm)")
+    if m.image.drop_path and m.image.backbone != "timm":
+        raise ValueError("model.image.drop_path needs a timm backbone (model.image.backbone=timm)")
     sources = cfg.eval.neural_map.variance_from
     if not sources or len(set(sources)) < len(sources) or not set(sources) <= set(VARIANCE_SOURCES):
         raise ValueError(

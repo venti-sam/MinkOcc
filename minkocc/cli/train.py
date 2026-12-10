@@ -9,6 +9,7 @@ Overrides use dotted keys, e.g. ``train.lr=2e-4 data.batch_size=1``.
 from __future__ import annotations
 
 import argparse
+import os
 
 from ..config import load_config
 
@@ -31,6 +32,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.work_dir:
         overrides.append(f"train.work_dir={args.work_dir}")
     cfg = load_config(args.config, overrides)
+    # Grow GPU memory in place instead of in fixed blocks: less fragmentation,
+    # so a frame with more voxels than usual is less likely to run out.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     from ..engine.trainer import Trainer
 
