@@ -173,6 +173,7 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 | `ablations/point_fusion.yaml` | The paper's per-point camera fusion, no depth head. |
 | `ablations/sweeps5.yaml` | Five LiDAR sweeps as input instead of one keyframe. |
 | `ablations/no_self_training.yaml` | No EMA teacher. |
+| `ablations/point_visibility.yaml` | Targets voted with the point z-buffer alone, without surfels (the targets built before them). |
 | `labelled/semi10.yaml` | 10% of the scenes with Occ3D labels (the paper's setting, with the protocol fixes). |
 | `labelled/semi10_teacher.yaml` | The above plus mean-teacher 3D pseudo-labels. |
 | `labelled/semi10_paper.yaml` | The paper's two-stage protocol and architecture. |

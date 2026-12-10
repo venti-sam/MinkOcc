@@ -29,11 +29,11 @@ _base_: base.yaml
 
 data:
   labelled_ratio: 0.0               # no split file: nothing is labelled
-  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero_surfels
 
 loss:
   class_weights:
-    counts_file: data/nuscenes/minkocc/class_counts_zero.json
+    counts_file: data/nuscenes/minkocc/class_counts_zero_surfels.json
 
 train:
   work_dir: work_dirs/minkocc_zero

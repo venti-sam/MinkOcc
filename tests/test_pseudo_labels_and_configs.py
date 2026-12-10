@@ -73,7 +73,8 @@ def test_config_layout():
             assert cfg.data.labelled_ratio > 0 and not cfg.eval.neural_map.enabled
         elif name.startswith("ablations"):  # the main config with one thing changed
             assert cfg.data.labelled_ratio == 0.0 and cfg.train.work_dir != main.train.work_dir
-            assert cfg.data.lidar_target_dir == main.data.lidar_target_dir
+            if name != os.path.join("ablations", "point_visibility.yaml"):  # its own targets
+                assert cfg.data.lidar_target_dir == main.data.lidar_target_dir
     ablation = load_config(os.path.join(CONFIG_DIR, "ablations", "sparse_conv.yaml"))
     assert ablation.model.bottleneck.type == "none" and not ablation.model.window_attention.strides
     assert load_config(os.path.join(CONFIG_DIR, "ablations", "sweeps5.yaml")).data.num_sweeps == 5

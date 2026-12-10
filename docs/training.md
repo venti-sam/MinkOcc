@@ -364,8 +364,9 @@ used in three ways:
    the depth comes from the image.
 3. **Visibility when lifting labels.** When 2D pseudo-labels are voted into
    3D (zero-label targets), a camera votes for a point only if the point is
-   visible in it. Visibility is tested against the LiDAR range image and a
-   camera z-buffer (`docs/data.md`).
+   visible in it. Visibility is tested against the LiDAR range image, a
+   camera z-buffer and the accumulated points rendered as surfels
+   (`docs/data.md`).
 
 Depth from LiDAR is sparse. On the synthetic 32-beam benchmark scene, 25-55%
 of the stride-8 cells get a return; sky and the gaps between beams get none,

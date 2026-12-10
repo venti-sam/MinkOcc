@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 import torch
 
 from minkocc.constants import (
@@ -96,7 +97,8 @@ def _scan_frames(tokens, acc):
     return [make_frame(tok, lidar_pts, LIDAR2EGO, np.eye(4), [], acc) for tok in tokens]
 
 
-def test_voted_semantics_match_the_scene(synthetic_root):
+@pytest.mark.parametrize("visibility", ["surfels", "points"])
+def test_voted_semantics_match_the_scene(synthetic_root, visibility):
     """End to end on the synthetic scene: perfect 2D labels in, voxel classes out."""
     import pickle
 
@@ -107,7 +109,7 @@ def test_voted_semantics_match_the_scene(synthetic_root):
     origin = np.zeros(3)
     views = [frame_views(i, cfg, origin) for i in infos]
     assert all(v is not None for vs in views for v in vs)
-    votes = lift_scene(frames, views, VoteConfig(), True, origin)
+    votes = lift_scene(frames, views, VoteConfig(visibility=visibility), True, origin)
     # The car's points are movable (kept in their own frame only), including
     # unseen ones next to seen ones. Other movable points are only road near
     # the car (unseen, or on a pixel the car's label bleeds into, plus the
@@ -131,7 +133,10 @@ def test_voted_semantics_match_the_scene(synthetic_root):
     # the free voxel above the road, a geometry effect, not a voting one).
     both = occ & (sem_gt != FREE_LABEL)
     labelled = both & (target.semantics != IGNORE_LABEL)
-    assert labelled.sum() > 0.6 * both.sum()
+    # Surfels label a little less of the road here: it is sampled by single
+    # laser rings 0.6 m apart, whose discs hide some of the road just behind
+    # them at grazing angles (on nuScenes the road share drops from 45 to 41%).
+    assert labelled.sum() > (0.6 if visibility == "points" else 0.55) * both.sum()
     assert (target.semantics[labelled] == sem_gt[labelled]).mean() > 0.97
 
 

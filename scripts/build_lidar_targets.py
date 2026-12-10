@@ -21,7 +21,9 @@ minkocc/label_lifting.py). Voting needs the 2D pseudo-labels of
 objects; ``--dynamic semantic`` uses none: points whose own-frame 2D label is
 a movable class stay in their own frame, unless other keyframes re-observe
 them and never see through them (parked objects, accumulated like static
-scene). The space behind a moving object stays unknown (``--mover-shadow``),
+scene). A point votes only from cameras that see it: by default the accumulated
+points are rendered as discs (``--visibility surfels``), so rays cannot slip
+between them. The space behind a moving object stays unknown (``--mover-shadow``),
 and voxels occupied only by other frames' points but crossed by
 ``--ghost-passes`` rays near the target frame become unknown.
 """
@@ -88,6 +90,12 @@ def main() -> None:
         help="other keyframes that must re-observe a movable point for it to count as "
         "parked and be accumulated like static scene (0: never)",
     )
+    parser.add_argument(
+        "--visibility",
+        choices=["surfels", "points"],
+        default=VoteConfig.visibility,
+        help="occluders of the scene votes: the accumulated points as discs, or the points alone",
+    )
     parser.add_argument("--vote-window", type=int, default=VoteConfig.window)
     parser.add_argument("--vote-max-depth", type=float, default=VoteConfig.max_depth)
     parser.add_argument("--min-votes", type=float, default=VoteConfig.min_votes)
@@ -122,6 +130,7 @@ def main() -> None:
         min_votes=args.min_votes,
         min_purity=args.min_purity,
         parked_min_support=args.parked_min_support,
+        visibility=args.visibility,
     )
     infos = load_infos(cfg.data.train_info)
     wanted = np.ones(len(infos), dtype=bool)

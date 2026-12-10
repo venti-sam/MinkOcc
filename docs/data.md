@@ -195,10 +195,26 @@ no 3D boxes, no lidarseg and no Occ3D. It follows Occ3D's own recipe
 * **Voting.** Static points of the whole scene are projected into every camera
   of every keyframe. A view votes only where the point is visible at that
   moment: the keyframe's LiDAR range image has no return clearly in front of
-  it, and it is the nearest point in its camera z-buffer cell. Votes from
-  pixels on a label boundary are down-weighted (2D masks bleed there). Each
-  occupied voxel takes the confidence-weighted majority class if
-  `--min-votes` and `--min-purity` are met, else 255 (no class).
+  it, it is the nearest point in its camera z-buffer cell, and no surfel lies
+  clearly in front of it (next item). Votes from pixels on a label boundary
+  are down-weighted (2D masks bleed there). Each occupied voxel takes the
+  confidence-weighted majority class if `--min-votes` and `--min-purity` are
+  met, else 255 (no class).
+* **Surfels** (`--visibility surfels`, the default; `points` turns them off).
+  Points alone leave holes, and a camera ray through a hole reaches the points
+  behind, which then take the label of what the camera sees in front. The
+  worst case is an object right beside the ego vehicle, below the LiDAR's
+  roofline: the scan barely samples it, so the wall behind a parked car is
+  voted "car". The accumulated points are therefore also rendered into each
+  camera as small discs (`minkocc/surfels.py`), with no class-specific rule:
+  each disc lies in the plane fitted to its neighbourhood (so a road or a wall
+  does not hide itself), grows as its neighbourhood thins out (so sparse
+  surfaces close), and faces the camera where no plane fits. A point on a
+  disc is in front of it within the disc's thickness, scaled by how obliquely
+  the ray meets the disc, so surfaces seen at grazing angles stay visible. A
+  keyframe ignores the discs its own scan saw through (an object that has
+  since left). The own-frame votes that find moving objects use the
+  keyframe's own points as discs too.
 
 Output: `state` as above, plus `semantics` (voted class per occupied voxel,
 255 where unsure). The script prints the share of occupied voxels that got a
@@ -247,6 +263,40 @@ First measurement (2010 training frames, every 14th, default thresholds):
   against 87 and 32 in Occ3D). Class weights ignore classes below
   `loss.class_weights.min_count` voxels per frame instead of giving them
   nearly all the weight.
+
+The leak behind movable objects was mostly a visibility fault: objects close to
+the ego vehicle, below the LiDAR's roofline, are barely sampled by the scan, so
+camera rays passed between their points. Surfels (above) fix it for every class
+at once. On 25 training scenes (1009 frames, every 29th scene, Occ3D as a
+development signal), `--visibility points` against `surfels`:
+
+| Of the voxels the target calls ... | points | surfels |
+|:--|--:|--:|
+| car, share that is car in Occ3D | 18.7% | 58.0% |
+| truck | 35.7% | 56.6% |
+| bus | 22.7% | 66.7% |
+| pedestrian | 28.4% | 71.9% |
+| manmade | 78.4% | 84.1% |
+| vegetation | 92.1% | 94.3% |
+| driveable surface | 88.2% | 89.0% |
+
+| Of Occ3D's voxels of ..., share the target labels right | points | surfels |
+|:--|--:|--:|
+| car | 24.7% | 22.6% |
+| driveable surface | 45.1% | 41.4% |
+| manmade | 41.3% | 39.4% |
+| vegetation | 29.6% | 24.9% |
+| terrain | 24.8% | 18.6% |
+
+The price is fewer labelled static voxels: discs of thin structures the camera
+sees past (cables, sparse branches) and of sparsely sampled ground hide some of
+what lies behind. Those voxels mostly become occupied without a class rather
+than wrongly labelled; their wrong labels fall (driveable surface 3.5 to 0.8%,
+manmade 14 to 7%). Tried and dropped: each scan's own range image as a
+triangle mesh (cars 21%: the gaps between rings are not the main leak); discs
+sized by their neighbourhood's spread, and thin discs for line-shaped
+neighbourhoods (a little more static coverage, but cars back to 36 to 49%,
+because a parked car seen in a few laser rings also looks like lines).
 
 `--dynamic boxes --semantics` is also allowed: box-compensated geometry with
 voted classes.
