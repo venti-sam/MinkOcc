@@ -153,11 +153,24 @@ def run_metadata(cfg: Config, config_path: str = "") -> dict:
     return meta
 
 
+def _wandb_base_url() -> str:
+    """The W&B server: $WANDB_BASE_URL, else wandb's own default (api.wandb.ai
+    before 2026, api.forge.coreweave.com since)."""
+    if os.environ.get("WANDB_BASE_URL"):
+        return os.environ["WANDB_BASE_URL"]
+    try:
+        from wandb.sdk.wandb_settings import Settings
+
+        return Settings().base_url
+    except Exception:  # an older or newer wandb without this
+        return "https://api.wandb.ai"
+
+
 def wandb_logged_in() -> bool:
     """A W&B API key is set or stored (``WANDB_API_KEY``, or ``wandb login`` in $NETRC / ~/.netrc)."""
     if os.environ.get("WANDB_API_KEY"):
         return True
-    host = urlparse(os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai")).hostname
+    host = urlparse(_wandb_base_url()).hostname
     path = os.environ.get("NETRC") or os.path.expanduser("~/.netrc")
     try:
         return os.path.isfile(path) and netrc.netrc(path).authenticators(host) is not None

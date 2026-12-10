@@ -69,13 +69,15 @@ def test_wandb_offline_run_resumes_the_same_run(tmp_path, monkeypatch):
 
 def test_wandb_login_is_found_in_netrc(tmp_path, monkeypatch):
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
-    monkeypatch.delenv("WANDB_BASE_URL", raising=False)
+    monkeypatch.setenv("WANDB_BASE_URL", "https://api.example-wandb.test")
     path = tmp_path / "netrc"
     monkeypatch.setenv("NETRC", str(path))
     assert not wandb_logged_in()
-    path.write_text("machine api.wandb.ai\n  login user\n  password test-key-not-real\n")
+    path.write_text("machine api.example-wandb.test\n  login user\n  password test-key-not-real\n")
     path.chmod(0o600)
     assert wandb_logged_in()
+    monkeypatch.setenv("WANDB_BASE_URL", "https://api.other.test")  # a login for another server
+    assert not wandb_logged_in()
     monkeypatch.setenv("WANDB_API_KEY", "test-key-not-real")
     path.unlink()
     assert wandb_logged_in()
