@@ -435,15 +435,37 @@ class Trainer:
         cams = list(self.cfg.data.cameras)
         return cams.index("CAM_FRONT") if "CAM_FRONT" in cams else 0
 
+    def _target_grid(self, targets) -> np.ndarray:
+        """The first frame's 3D training target as class ids: free, a class, or
+        NO_CLASS (occupied, no class voted). Unknown voxels count as free."""
+        state = targets.state[0].cpu().numpy()
+        sem = targets.semantics[0].cpu().numpy()
+        target = np.full(state.shape, self.cfg.classes.free_label, np.uint8)
+        occupied = state == STATE_OCCUPIED
+        target[occupied] = np.where(sem[occupied] == IGNORE_LABEL, NO_CLASS, sem[occupied])
+        return target
+
+    @torch.no_grad()
+    def _predict_one(self, sample: dict) -> tuple[dict, np.ndarray]:
+        """(batch, dense class ids) for one dataset sample, the model in eval mode."""
+        net = unwrap(self.model)
+        was_training = net.training
+        net.eval()
+        batch = move_to_device(collate([sample]), self.device)
+        with torch.autocast(
+            self.device.type,
+            dtype=self.amp_dtype or torch.float32,
+            enabled=self.amp_dtype is not None,
+        ):
+            out = net(batch)
+        net.train(was_training)
+        return batch, dense_prediction(out, net.grid.shape)[0].cpu().numpy()
+
     def _train_preview(self, batch: dict, out, targets) -> None:
         """The first frame of the batch: front camera | training target | prediction."""
         cls = self.cfg.classes
         pred = dense_prediction(out, unwrap(self.model).grid.shape)[0].cpu().numpy()
-        state = targets.state[0].cpu().numpy()
-        sem = targets.semantics[0].cpu().numpy()
-        target = np.full(state.shape, cls.free_label, np.uint8)
-        occupied = state == STATE_OCCUPIED
-        target[occupied] = np.where(sem[occupied] == IGNORE_LABEL, NO_CLASS, sem[occupied])
+        target = self._target_grid(targets)
         # Undo the BEV flip augmentation (its own inverse), so the view matches the camera.
         g = batch["grid_from_ego"][0].cpu().numpy()
         target, pred = (flip_grid(a, bool(g[0, 0] < 0), bool(g[1, 1] < 0)) for a in (target, pred))
@@ -460,42 +482,94 @@ class Trainer:
             {"preview/train": img}, self.step, {"preview/train": str(batch["token"][0])}
         )
 
-    @torch.no_grad()
-    def _val_previews(self, loader) -> None:
-        """A few fixed val frames: front camera | Occ3D (camera mask) | prediction."""
-        n = self.cfg.train.tracking.preview_frames
-        if n <= 0 or not self.dist.is_main:
-            return
-        ds = loader.dataset
-        cls, net = self.cfg.classes, unwrap(self.model)
-        palette = cls.palette()
-        was_training = net.training
-        net.eval()
+    def _occ3d_parts(self, sem: np.ndarray, mask: np.ndarray, pred: np.ndarray):
+        """The Occ3D and prediction panels, both limited to what Occ3D scores:
+        the prediction outside Occ3D's camera mask is drawn faded."""
+        cls, palette = self.cfg.classes, self.cfg.classes.palette()
+        known = mask.any(axis=2)
+        gt = np.where(mask, sem, cls.free_label)
+        return (
+            ("Occ3D (camera mask)", bev_image(gt, palette, cls.free_label, known=known)),
+            (
+                "prediction (faded: not scored)",
+                bev_image(pred, palette, cls.free_label, known=known, scored=mask),
+            ),
+        )
+
+    def val_preview_images(self, loader) -> tuple[dict, dict]:
+        """Fixed val frames: front camera | Occ3D (camera mask) | prediction."""
         images, captions = {}, {}
-        for k, i in enumerate(np.linspace(0, len(ds) - 1, n).round().astype(int).tolist()):
-            batch = move_to_device(collate([ds[i]]), self.device)
-            with torch.autocast(
-                self.device.type,
-                dtype=self.amp_dtype or torch.float32,
-                enabled=self.amp_dtype is not None,
-            ):
-                out = net(batch)
-            pred = dense_prediction(out, net.grid.shape)[0].cpu().numpy()
-            gt = batch["occ3d_semantics"][0].cpu().numpy()
+        ds = loader.dataset
+        n = self.cfg.train.tracking.preview_frames
+        for k, i in enumerate(np.linspace(0, len(ds) - 1, max(n, 0)).round().astype(int)):
+            batch, pred = self._predict_one(ds[int(i)])
+            sem = batch["occ3d_semantics"][0].cpu().numpy()
             mask = batch["occ3d_mask_camera"][0].cpu().numpy().astype(bool)
-            gt = np.where(mask, gt, cls.free_label)
-            known = mask.any(axis=2)
+            cam = camera_image(batch["images"][0, self._front_camera()], 400)
             name = f"preview/val_{k}"
-            images[name] = panel(
-                [
-                    ("front camera", camera_image(batch["images"][0, self._front_camera()], 400)),
-                    ("Occ3D (camera mask)", bev_image(gt, palette, cls.free_label, known=known)),
-                    ("prediction", bev_image(pred, palette, cls.free_label, known=known)),
-                ]
-            )
+            images[name] = panel([("front camera", cam), *self._occ3d_parts(sem, mask, pred)])
             captions[name] = str(batch["token"][0])
-        net.train(was_training)
-        self.tracker.images(images, self.step, captions)
+        return images, captions
+
+    def train_preview_images(self) -> tuple[dict, dict]:
+        """Fixed training frames: front camera | Occ3D | the pseudo-label target
+        the model trains on | prediction.
+
+        Occ3D is read here for the picture only, never for the loss, and is left
+        out where the dataset has none. The model has trained on these frames,
+        so the prediction shows how well it fits its targets, not how it
+        generalises.
+        """
+        images, captions = {}, {}
+        n = self.cfg.train.tracking.preview_train_frames
+        if n <= 0:
+            return images, captions
+        cfg, cls = self.cfg, self.cfg.classes
+        bev_args = (cls.palette(), cls.free_label)
+        if getattr(self, "_preview_set", None) is None:
+            self._preview_set = NuScenesOccDataset(
+                cfg,
+                "train",
+                augment=False,
+                load_sup2d=False,
+                load_depth=False,
+                infos=self.train_set.infos,
+            )
+        ds = self._preview_set
+        phase = phase_for_epoch(cfg, max(self.epoch - 1, 0))  # the epoch just trained
+        for k, i in enumerate(np.linspace(0, len(ds) - 1, n).round().astype(int)):
+            info = ds.infos[int(i)]
+            batch, pred = self._predict_one(ds[int(i)])
+            targets = build_targets(
+                batch, phase, cfg.data.ignore_unobserved, free_label=cls.free_label
+            )
+            target = self._target_grid(targets)
+            parts = [("front camera", camera_image(batch["images"][0, self._front_camera()], 400))]
+            try:
+                sem, mask, _ = ds.load_occ3d(info)
+            except FileNotFoundError:
+                sem = mask = None
+            pseudo = ("pseudo-label target (grey: no class)", bev_image(target, *bev_args))
+            if sem is not None:
+                occ3d, prediction = self._occ3d_parts(sem, mask.astype(bool), pred)
+                parts += [occ3d, pseudo, prediction]
+            else:
+                parts += [pseudo, ("prediction", bev_image(pred, *bev_args))]
+            name = f"preview/train_fixed_{k}"
+            images[name] = panel(parts)
+            captions[name] = str(info["token"])
+        return images, captions
+
+    @torch.no_grad()
+    def _log_previews(self, loader) -> None:
+        if not self.dist.is_main:
+            return
+        images, captions = self.val_preview_images(loader)
+        more, more_captions = self.train_preview_images()
+        images.update(more)
+        captions.update(more_captions)
+        if images:
+            self.tracker.images(images, self.step, captions)
 
     # ------------------------------------------------------------- train
     def train_step(self, batch: dict, phase: PhaseConfig) -> dict[str, float]:
@@ -659,7 +733,7 @@ class Trainer:
         flat["val/time_min"] = (time.time() - t0) / 60
         self._log(flat)
         self._eval_tables(result)
-        self._val_previews(loader)
+        self._log_previews(loader)
         if scene_stride == self.cfg.train.eval_scene_stride:  # compare like with like
             self._keep_best(result)
         return result

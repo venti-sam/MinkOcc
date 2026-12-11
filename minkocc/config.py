@@ -302,6 +302,8 @@ class TrackingConfig:
     run_name: str = ""  # default: the work_dir's folder name
     tags: list[str] = field(default_factory=list)
     preview_frames: int = 4  # val frames drawn at each evaluation (Occ3D | prediction)
+    # training frames drawn at each evaluation (Occ3D | pseudo-label target | prediction)
+    preview_train_frames: int = 4
     preview_interval: int = 2000  # optimizer steps between drawings of a training frame; 0 = never
 
 

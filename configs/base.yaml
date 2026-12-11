@@ -138,6 +138,7 @@ train:
     wandb_project: ""               # Weights & Biases project; "" = off
     wandb_mode: auto                # online with a W&B login, else offline (wandb sync later)
     preview_frames: 4               # val frames drawn at each evaluation
+    preview_train_frames: 4         # training frames drawn at each evaluation, with their pseudo-labels
     preview_interval: 2000          # steps between drawings of a training frame
 
 eval:

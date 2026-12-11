@@ -36,6 +36,7 @@ log = logging.getLogger("minkocc")
 NO_CLASS = 254  # an occupied voxel without a class (drawn grey)
 NO_CLASS_RGB = (150, 150, 150)
 IGNORE = 255  # not drawn
+FADE = 0.35  # how strongly an occupied voxel outside ``scored`` is drawn
 
 
 def bev_image(
@@ -44,29 +45,38 @@ def bev_image(
     free_label: int,
     scale: int = 2,
     known: np.ndarray | None = None,
+    scored: np.ndarray | None = None,
 ) -> np.ndarray:
     """(X * scale, Y * scale, 3) uint8 RGB top view of an (X, Y, Z) grid of class ids.
 
     ``free_label`` and 255 are empty (dark grey), :data:`NO_CLASS` is an
     occupied voxel without a class (mid grey). Columns where ``known`` (X, Y)
-    is False are darker. Rows run from the front (top) to the back, columns
-    from left to right. The background is dark because Occ3D's colour for
-    manmade is nearly white.
+    is False are darker. With ``scored`` (X, Y, Z bool, e.g. Occ3D's camera
+    mask), occupied voxels outside it are drawn faded, and only in columns
+    without an occupied voxel inside it. Rows run from the front (top) to the
+    back, columns from left to right. The background is dark because Occ3D's
+    colour for manmade is nearly white.
     """
     sem = np.asarray(semantics)
     occupied = (sem != free_label) & (sem != IGNORE)
     nz = sem.shape[2]
-    top = nz - 1 - np.argmax(occupied[:, :, ::-1], axis=2)
-    has = occupied.any(axis=2)
-    cls = np.take_along_axis(sem, top[..., None], axis=2)[..., 0]
     lut = np.zeros((256, 3), np.float32)
     lut[: len(palette)] = palette
     lut[NO_CLASS] = NO_CLASS_RGB
-    shade = 0.55 + 0.45 * top / max(nz - 1, 1)  # lower voxels darker
-    img = np.full((*has.shape, 3), 48.0, np.float32)
+    img = np.full((*occupied.shape[:2], 3), 48.0, np.float32)
     if known is not None:
         img[~np.asarray(known, bool)] = 24.0
-    img[has] = lut[cls[has]] * shade[has, None]
+    if scored is None:
+        layers = [(occupied, 1.0)]
+    else:
+        scored = np.asarray(scored, bool)
+        layers = [(occupied & ~scored, FADE), (occupied & scored, 1.0)]  # the second on top
+    for occ, strength in layers:
+        top = nz - 1 - np.argmax(occ[:, :, ::-1], axis=2)
+        has = occ.any(axis=2)
+        cls = np.take_along_axis(sem, top[..., None], axis=2)[..., 0]
+        shade = 0.55 + 0.45 * top / max(nz - 1, 1)  # lower voxels darker
+        img[has] = strength * lut[cls[has]] * shade[has, None] + (1 - strength) * img[has]
     img = img[::-1, ::-1]  # ego x (forward) up, y (left) to the left
     img = np.repeat(np.repeat(img, scale, axis=0), scale, axis=1)
     cx, cy = img.shape[0] // 2, img.shape[1] // 2  # the ego vehicle

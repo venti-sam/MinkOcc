@@ -68,6 +68,7 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
             "train.teacher.threshold": 0.0,
             "train.tracking.preview_interval": 1,
             "train.tracking.preview_frames": 1,
+            "train.tracking.preview_train_frames": 1,
             "eval.max_samples": 2,
             "loss.class_weights.type": "effective_number",
             "loss.class_weights.counts_file": str(tmp_path / "counts.json"),
@@ -93,6 +94,9 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
         assert any((work / "tensorboard").iterdir())  # scalars, previews, tables
     except ImportError:
         pass
+    images, captions = trainer.train_preview_images()  # camera | Occ3D | pseudo-label | prediction
+    assert list(images) == ["preview/train_fixed_0"] and set(captions) == set(images)
+    assert images["preview/train_fixed_0"].ndim == 3
     counts = json.loads((tmp_path / "counts.json").read_text())
     assert counts["num_frames"] == len(trainer.train_set.labelled_indices)
     assert (work / "latest.pth").exists() and (work / "epoch_2.pth").exists()

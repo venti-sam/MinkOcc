@@ -28,6 +28,21 @@ def test_bev_shows_the_top_class_front_up_left_left():
     assert (bev_image(sem, PALETTE, FREE_LABEL, scale=1, known=known)[5, 1] == 24).all()
 
 
+def test_bev_fades_what_is_not_scored():
+    sem = np.full((10, 10, 4), FREE_LABEL, np.uint8)  # the ego marker covers rows 3-6
+    sem[0, 0, 3] = CAR  # unscored, above a scored voxel: the scored one is drawn
+    sem[0, 0, 0] = CAR
+    sem[1, 1, 3] = CAR  # unscored only: faded
+    sem[2, 2, 3] = CAR  # scored: full colour
+    scored = np.zeros(sem.shape, bool)  # nothing else scored
+    scored[0, 0, 0] = scored[2, 2, 3] = True
+    img = bev_image(sem, PALETTE, FREE_LABEL, scale=1, scored=scored)[::-1, ::-1]  # back to x, y
+    full, faded = img[2, 2].astype(int), img[1, 1].astype(int)
+    assert (full == PALETTE[CAR]).all()
+    assert (np.abs(faded - (0.35 * PALETTE[CAR] + 0.65 * 48)) <= 1).all()
+    assert img[0, 0].max() < PALETTE[CAR].max()  # the low scored voxel, shaded darker
+
+
 def _cfg(tmp_path, **tracking):
     overrides = [f"train.work_dir={tmp_path}"] + [
         f"train.tracking.{k}={v}" for k, v in tracking.items()

@@ -535,10 +535,18 @@ What is logged (`minkocc/engine/tracking.py`):
   summary hold the best mIoU among the evaluations on the same scenes.
 * **Pictures**: a bird's-eye view (the highest occupied voxel of each column,
   darker when lower, ego vehicle in the middle, front up) next to the front
-  camera. At each evaluation `train.tracking.preview_frames` fixed val frames,
-  Occ3D against the prediction; every `train.tracking.preview_interval` steps
-  a training frame, its target against the prediction. A legend is logged at
-  the start.
+  camera. At each evaluation:
+  * `train.tracking.preview_frames` fixed val frames: Occ3D against the
+    prediction. Predictions outside Occ3D's camera mask (inside buildings,
+    behind walls), which Occ3D does not score, are faded.
+  * `train.tracking.preview_train_frames` fixed training frames: Occ3D, the
+    pseudo-label target the model trains on, and the prediction, to tell label
+    errors from model errors. Occ3D is read for the picture only. The model
+    has trained on these frames, so they show how well it fits its targets.
+
+  Every `train.tracking.preview_interval` steps a training frame from the
+  current batch: its target against the prediction. A legend is logged at the
+  start.
 * **The run**: git commit, branch and uncommitted changes, config file, target
   folder, a hash of the class counts, GPU, parameter count, class weights.
 
