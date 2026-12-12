@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -12,6 +13,7 @@ from minkocc.data import NuScenesOccDataset, collate
 from minkocc.eval import build_val_loader, evaluate, format_metrics
 from minkocc.models import OccOutput
 from minkocc.neural_map import UNKNOWN, NeuralMap, Observation, frame_observation, pwta
+from minkocc.taxonomy import OCC3D
 
 from .conftest import GRID, LIDAR2EGO, make_test_config
 
@@ -78,7 +80,7 @@ def test_pwta_follows_the_ame2_rule():
 
 def test_map_keeps_what_a_later_frame_cannot_see():
     cfg = NeuralMapConfig(stochastic=False)
-    m = NeuralMap(GRID, cfg)
+    m = NeuralMap(GRID, cfg, classes=OCC3D)
     assert m.shape == (96, 96, 24)  # the 64 x 64 grid at any heading, plus the margins
     wall = (slice(40, 42), slice(20, 30), slice(2, 6))
     road = (slice(10, 30), slice(20, 30), slice(0, 1))
@@ -103,7 +105,7 @@ def test_map_keeps_what_a_later_frame_cannot_see():
 
 def test_map_is_world_aligned_under_rotation():
     cfg = NeuralMapConfig(stochastic=False)
-    m = NeuralMap(GRID, cfg)
+    m = NeuralMap(GRID, cfg, classes=OCC3D)
     block = (slice(40, 46), slice(30, 36), slice(4, 8))
     obs = observe(cfg, (block, WALL, 0.1))
     m.update(obs, pose(), 0.0)
@@ -122,7 +124,7 @@ def test_map_is_world_aligned_under_rotation():
 
     # A frame taken at an angle comes back as itself from update(); the copy
     # stored in the map is resampled once (nearest cell), so close but not equal.
-    turned = NeuralMap(GRID, cfg)
+    turned = NeuralMap(GRID, cfg, classes=OCC3D)
     fused, _ = turned.update(obs, there, 0.0)
     assert torch.equal(fused, obs.label)
     stored = turned.read(there)[0] == WALL
@@ -135,7 +137,7 @@ def test_map_is_world_aligned_under_rotation():
 
 def test_map_follows_the_vehicle():
     cfg = NeuralMapConfig(stochastic=False)
-    m = NeuralMap(GRID, cfg)
+    m = NeuralMap(GRID, cfg, classes=OCC3D)
     wall = (slice(40, 42), slice(20, 30), slice(2, 6))
     m.update(observe(cfg, (wall, WALL, 0.1)), pose(), 0.0)
     start = m.origin.clone()
@@ -156,7 +158,7 @@ def test_map_follows_the_vehicle():
 
 def test_movers_and_free_space_are_forgotten_and_statics_kept():
     cfg = NeuralMapConfig(stochastic=False, movable_growth=0.2, free_growth=0.1)
-    m = NeuralMap(GRID, cfg)
+    m = NeuralMap(GRID, cfg, classes=OCC3D)
     car, wall, road = (30, 30, 3), (40, 30, 3), (20, 30, 3)
     obs = observe(cfg, (car, CAR, 0.1), (wall, WALL, 0.1), (road, FREE_LABEL, 0.2))
     m.update(obs, pose(), 10.0)
@@ -181,7 +183,7 @@ def test_movers_and_free_space_are_forgotten_and_statics_kept():
 
     # A LiDAR ray through a voxel clears what was seen once, but not what
     # several frames agreed on.
-    m = NeuralMap(GRID, cfg)
+    m = NeuralMap(GRID, cfg, classes=OCC3D)
     for _ in range(4):
         m.update(observe(cfg, (wall, WALL, 0.05)), pose(), 0.0)
     m.update(observe(cfg, (car, CAR, 0.05)), pose(), 0.0)
@@ -227,6 +229,13 @@ def test_frame_observation():
     assert int((obs.label != UNKNOWN).sum()) == 1 and obs.label[20, 20, 5] == CAR
     expected = 1 - logits[5].softmax(0)[CAR]
     torch.testing.assert_close(obs.var[20, 20, 5], expected)
+
+    # With a confidence head, variance_from class_prob still takes the class probability.
+    out = OccOutput(coords, logits, torch.ones(6), [], 2, None, conf)
+    obs = frame_observation(out, 1, GRID, cfg, variance="class_prob")
+    torch.testing.assert_close(obs.var[20, 20, 5], expected)
+    with pytest.raises(ValueError):
+        frame_observation(out, 1, GRID, cfg, variance="entropy")
 
 
 class HalfBlind(torch.nn.Module):
@@ -292,6 +301,24 @@ def test_evaluation_scores_the_fused_predictions(synthetic_root, tmp_path):
         assert (sem[:, :32] == FREE_LABEL).all()
         assert (d["semantics_fused"][:, :32] == CAR).any()  # remembered from the frame before
         assert d["unknown"].dtype == bool
+    assert "variance from the confidence head" in text
+    # A second variance source fuses the same predictions again.
+    both = make_test_config(
+        synthetic_root,
+        **{
+            "eval.neural_map.enabled": "true",
+            "eval.neural_map.variance_from": "[confidence, class_prob]",
+        },
+    )
+    compared = evaluate(HalfBlind(), build_val_loader(both), both, torch.device("cpu"))
+    other = compared["neural_map_class_prob"]
+    assert other["variance_from"] == "class_prob" and other["num_frames"] == 4
+    assert compared["neural_map"]["mIoU"] == fused["mIoU"]
+    assert other["geometry_IoU"] > result["geometry_IoU"] + 15
+    assert "variance from the class probability" in format_metrics(compared)
+    for bad in ("[]", "[confidence, confidence]", "[entropy]"):
+        with pytest.raises(ValueError):
+            make_test_config(synthetic_root, **{"eval.neural_map.variance_from": bad})
     # Without the map the result and the files are as before.
     plain = make_test_config(synthetic_root)
     again = evaluate(HalfBlind(), build_val_loader(plain), plain, torch.device("cpu"))

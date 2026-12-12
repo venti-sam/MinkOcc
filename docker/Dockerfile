@@ -50,7 +50,10 @@ mods = [importlib.import_module(m.name) for m in pkgutil.walk_packages(minkocc._
 print('minkocc', minkocc.__version__, '-', len(mods), 'modules import; torch', torch.__version__)"
 RUN rm -rf /workspace/minkocc/minkocc /workspace/minkocc/*.egg-info
 
+# NETRC: `wandb login` stores its key in the cache volume, so it survives a rebuild (start.sh also passes
+# WANDB_API_KEY through from the host).
 ENV PYTHONUNBUFFERED=1 \
+    NETRC=/home/minkocc/.cache/netrc \
     HF_HOME=/home/minkocc/.cache/huggingface \
     TORCH_HOME=/home/minkocc/.cache/torch \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics

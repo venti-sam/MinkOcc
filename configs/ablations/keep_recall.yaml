@@ -1,0 +1,12 @@
+# Ablation: the keep thresholds of the 3.2, 1.6 and 0.8 m decoder levels are set
+# from the target-occupied voxels: each level keeps at least this share of them
+# (and every voxel above logit 0), instead of cutting at p = 0.5. A cell dropped at
+# a coarse level is lost for good, so those levels get more recall.
+_base_: ../minkocc_zero.yaml
+
+model:
+  decoder:
+    keep_recall: [0.995, 0.99, 0.98]
+
+train:
+  work_dir: work_dirs/ablations/keep_recall

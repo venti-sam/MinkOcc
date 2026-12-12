@@ -67,6 +67,44 @@ Occ3D file stops at start-up instead of failing mid-epoch.
 The nuScenes metadata also holds the 3D boxes. `minkocc_zero` never reads
 them (`--dynamic semantic`), and the info files only record them.
 
+## Classes
+
+The class list is a config section, `classes:` (`minkocc/taxonomy.py`). It
+defaults to Occ3D-nuScenes' 18 classes, so a config that does not mention it
+behaves as before. It decides the model's output size, the free id, which
+classes the label lifting treats as movable (kept out of the static scene)
+and the neural map forgets, the prompts of the 2D pseudo-labeller, and the
+names in the metrics.
+
+```yaml
+classes:
+  names: [car, road, building, free]      # occupied classes, then "free" (always last)
+  movable: [car]                          # classes that can move
+  prompts:                                # text prompts of scripts/generate_pseudo_labels.py
+    car: [car, van]
+    road: [road]
+    building: [building, wall]
+    sky: [sky]
+```
+
+Rules, checked when the config loads: `free` is last and named so; no class
+is called `sky` (a 2D label); at most 254 classes (254 and 255 are reserved);
+`movable` and `prompts` name classes of the list. Set all three when you
+change `names`: the Occ3D prompts do not fit another list, and the loader says
+so. `classes.prompts` is only read by the pseudo-labeller.
+
+What this does not cover yet: the cameras (`data.cameras`, defaults to
+nuScenes' six), the dataset reader (`minkocc/data/dataset.py` expects the
+nuScenes info files and Occ3D ground truth, hence the `occ3d_*` batch keys and
+`data.sup2d_label_space: occ3d`, which means "the ids of `classes`"), and the
+LiDAR range-image bins of the label lifting (`VoteConfig.range_*`, matched to
+the nuScenes sensor). Metrics and the Occ3D comparison script still assume
+Occ3D's ground truth. `scripts/benchmark.py` and
+`scripts/compare_targets_with_occ3d.py` are about Occ3D itself and use its
+class ids. `tests/test_taxonomy.py` runs a 4-class list through the model,
+losses, teacher, neural map and metrics, and fails if pipeline code imports
+the Occ3D constants again.
+
 ## 1. Info files
 
 ```bash
@@ -79,6 +117,11 @@ schema is in the script's docstring. Records include global 3D boxes with
 instance tokens, which the LiDAR accumulation needs. Info files from the
 first release are not compatible: their camera matrices were the source of
 gap #1.
+
+The script stops if keyframe files are missing. With a partial download, pass
+`--skip-missing`: it leaves out every scene that has a missing LiDAR or camera
+keyframe and says how many. The steps below skip what already exists, so
+rerun the script and then the same commands when the rest has arrived.
 
 ## 2. Labelled / unlabelled split
 
@@ -152,10 +195,26 @@ no 3D boxes, no lidarseg and no Occ3D. It follows Occ3D's own recipe
 * **Voting.** Static points of the whole scene are projected into every camera
   of every keyframe. A view votes only where the point is visible at that
   moment: the keyframe's LiDAR range image has no return clearly in front of
-  it, and it is the nearest point in its camera z-buffer cell. Votes from
-  pixels on a label boundary are down-weighted (2D masks bleed there). Each
-  occupied voxel takes the confidence-weighted majority class if
-  `--min-votes` and `--min-purity` are met, else 255 (no class).
+  it, it is the nearest point in its camera z-buffer cell, and no surfel lies
+  clearly in front of it (next item). Votes from pixels on a label boundary
+  are down-weighted (2D masks bleed there). Each occupied voxel takes the
+  confidence-weighted majority class if `--min-votes` and `--min-purity` are
+  met, else 255 (no class).
+* **Surfels** (`--visibility surfels`, the default; `points` turns them off).
+  Points alone leave holes, and a camera ray through a hole reaches the points
+  behind, which then take the label of what the camera sees in front. The
+  worst case is an object right beside the ego vehicle, below the LiDAR's
+  roofline: the scan barely samples it, so the wall behind a parked car is
+  voted "car". The accumulated points are therefore also rendered into each
+  camera as small discs (`minkocc/surfels.py`), with no class-specific rule:
+  each disc lies in the plane fitted to its neighbourhood (so a road or a wall
+  does not hide itself), grows as its neighbourhood thins out (so sparse
+  surfaces close), and faces the camera where no plane fits. A point on a
+  disc is in front of it within the disc's thickness, scaled by how obliquely
+  the ray meets the disc, so surfaces seen at grazing angles stay visible. A
+  keyframe ignores the discs its own scan saw through (an object that has
+  since left). The own-frame votes that find moving objects use the
+  keyframe's own points as discs too.
 
 Output: `state` as above, plus `semantics` (voted class per occupied voxel,
 255 where unsure). The script prints the share of occupied voxels that got a
@@ -163,8 +222,81 @@ class, the class histogram, and how many movable-class points it took for
 parked. On a nuScenes scene expect most static surfaces to be labelled; a
 class missing from the histogram means its 2D prompt is not working, and a
 parked share near 0% or 100% means the parked test is not. On scenes with
-Occ3D, compare `semantics` with it before a long run. Thresholds and windows
-are untuned.
+Occ3D, compare the targets with it before a long run:
+
+```bash
+python scripts/compare_targets_with_occ3d.py configs/minkocc_zero.yaml --stride 14
+```
+
+It reads Occ3D only to report, inside the camera mask, how much of Occ3D's
+occupied space the target occupies, leaves unknown or calls free, and for each
+class what share of its voxels the target labels correctly, and how many of the
+voxels the target calls that class are that class in Occ3D. Thresholds and
+windows are untuned. Choosing them from this output uses Occ3D as a validation
+signal; report it as such.
+
+First measurement (2010 training frames, every 14th, default thresholds):
+
+* **Geometry is reliable.** Where the target says occupied it is right 98.9%
+  of the time, and 98.6% of its free/occupied calls agree with Occ3D. It
+  occupies 56% of Occ3D's occupied voxels, leaves 40% unknown (no supervision
+  there; Occ3D densifies surfaces the LiDAR never hit) and calls 4.5% free.
+  Of Occ3D's free voxels, 87% are free and 13% unknown in the target.
+* **Static classes are good:** precision 92% vegetation, 87% driveable
+  surface, 83% manmade, 76% sidewalk, 73% terrain.
+* **Movable classes are not.** Of the voxels the target calls car, truck, bus,
+  pedestrian or barrier, only 21%, 32%, 21%, 22% and 30% are that class in
+  Occ3D; the rest are manmade, road, sidewalk or vegetation voxels. They are
+  not a thin halo around real objects: only 1 to 5% lie within one voxel of a
+  voxel that Occ3D labels with that class, and the median distance to one is
+  16 voxels (6 m) for cars and 30 voxels for trucks and buses. The 2D labels
+  themselves look clean (tight car masks on the frames drawn), so the fault is
+  in the lifting. They are on walls, kerbs and ground, and 47% have a real car
+  between them and the ego, against 16% of other occupied voxels: points behind
+  a car seem to take its label, probably where the keyframe's LiDAR passes
+  glass or misses wet paint, so the visibility test lets them through. Not
+  verified beyond that.
+  About 30% of Occ3D's vehicle voxels are free in the target (the vehicle
+  moved, so other keyframes' rays pass through where it was); most of the rest
+  have no class.
+* **`trailer` and `others` are never produced** (under 0.01 voxels per frame,
+  against 87 and 32 in Occ3D). Class weights ignore classes below
+  `loss.class_weights.min_count` voxels per frame instead of giving them
+  nearly all the weight.
+
+The leak behind movable objects was mostly a visibility fault: objects close to
+the ego vehicle, below the LiDAR's roofline, are barely sampled by the scan, so
+camera rays passed between their points. Surfels (above) fix it for every class
+at once. On 25 training scenes (1009 frames, every 29th scene, Occ3D as a
+development signal), `--visibility points` against `surfels`:
+
+| Of the voxels the target calls ... | points | surfels |
+|:--|--:|--:|
+| car, share that is car in Occ3D | 18.7% | 58.0% |
+| truck | 35.7% | 56.6% |
+| bus | 22.7% | 66.7% |
+| pedestrian | 28.4% | 71.9% |
+| manmade | 78.4% | 84.1% |
+| vegetation | 92.1% | 94.3% |
+| driveable surface | 88.2% | 89.0% |
+
+| Of Occ3D's voxels of ..., share the target labels right | points | surfels |
+|:--|--:|--:|
+| car | 24.7% | 22.6% |
+| driveable surface | 45.1% | 41.4% |
+| manmade | 41.3% | 39.4% |
+| vegetation | 29.6% | 24.9% |
+| terrain | 24.8% | 18.6% |
+
+The price is fewer labelled static voxels: discs of thin structures the camera
+sees past (cables, sparse branches) and of sparsely sampled ground hide some of
+what lies behind. Those voxels mostly become occupied without a class rather
+than wrongly labelled; their wrong labels fall (driveable surface 3.5 to 0.8%,
+manmade 14 to 7%). Tried and dropped: each scan's own range image as a
+triangle mesh (cars 21%: the gaps between rings are not the main leak); discs
+sized by their neighbourhood's spread, and thin discs for line-shaped
+neighbourhoods (a little more static coverage, but cars back to 36 to 49%,
+because a parked car seen in a few laser rings also looks like lines).
 
 `--dynamic boxes --semantics` is also allowed: box-compensated geometry with
 voted classes.
@@ -177,11 +309,20 @@ python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --device cuda
 ```
 
 Grounding-DINO (`IDEA-Research/grounding-dino-base`) and SAM
-(`facebook/sam-vit-huge`) via Hugging Face. Prompts cover all Occ3D classes
-except "others", plus the sky (`minkocc/data/pseudo_labels.py`). Where masks
+(`facebook/sam-vit-huge`) via Hugging Face. Prompts are `classes.prompts`:
+for Occ3D every class except "others", plus the sky (`minkocc/taxonomy.py`). Where masks
 overlap, the highest detection score wins, and that score is stored as the
 pixel confidence. Labels are written in Occ3D ids at 1/4 resolution (225x400,
-about 30 KB per image). A `meta.json` records prompts, models and thresholds.
+about 8 KB per image). A `meta.json` records prompts, models, thresholds and
+the precision.
+
+Measured on an RTX 5080: 0.6 s per image, so about 28 hours for the 168,780
+training images. Both models run in half precision, and Grounding-DINO's image
+features are shared by the five prompt groups of an image. `--fp32` runs at
+full precision and takes 3 times as long. Half precision moves the detection
+scores by 0.003 on average with no bias, so about 1% of the detections land on
+the other side of the box threshold; the targets built from two scenes with
+either setting had the same statistics.
 
 To reuse the first release's labels (18-class Grounded-SAM space, full
 resolution):

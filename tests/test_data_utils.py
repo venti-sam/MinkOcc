@@ -85,3 +85,35 @@ def test_label_map_roundtrip_and_missing(tmp_path):
     np.testing.assert_array_equal(lab, label[1::2, 1::2])
     np.testing.assert_allclose(c, conf[1::2, 1::2], atol=1 / 255)
     assert load_label_map(str(tmp_path / "missing.npz"), "occ3d", (4, 4)) is None
+
+
+def test_create_infos_leaves_out_scenes_with_missing_keyframes(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "create_infos.py"
+    spec = importlib.util.spec_from_file_location("create_infos", script)
+    create_infos = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(create_infos)
+
+    def info(scene, frame):
+        stem = f"{scene}-{frame}"
+        return {
+            "scene_name": scene,
+            "lidar_path": f"samples/LIDAR_TOP/{stem}.bin",
+            "cams": {"CAM_FRONT": {"path": f"samples/CAM_FRONT/{stem}.jpg"}},
+            # Sweeps are read only with data.num_sweeps > 1, so they do not count.
+            "sweeps": [{"path": f"sweeps/LIDAR_TOP/{stem}.bin"}],
+        }
+
+    infos = [info(scene, frame) for scene in ("scene-0001", "scene-0002") for frame in range(3)]
+    for i in infos:
+        for rel in create_infos.keyframe_paths(i):
+            path = tmp_path / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+    (tmp_path / infos[4]["cams"]["CAM_FRONT"]["path"]).unlink()  # one image of scene-0002
+
+    kept, missing = create_infos.drop_incomplete_scenes(infos, str(tmp_path))
+    assert missing == {"scene-0002": 1}
+    assert [i["scene_name"] for i in kept] == ["scene-0001"] * 3

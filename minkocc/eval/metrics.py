@@ -15,18 +15,14 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ..constants import FREE_LABEL, NUM_CLASSES, OCC3D_CLASSES
+from ..taxonomy import OCC3D, Taxonomy
 
 
 class OccupancyMetrics:
-    def __init__(
-        self,
-        num_classes: int = NUM_CLASSES,
-        free_label: int = FREE_LABEL,
-        use_camera_mask: bool = True,
-    ):
-        self.num_classes = num_classes
-        self.free_label = free_label
+    def __init__(self, classes: Taxonomy = OCC3D, use_camera_mask: bool = True):
+        self.classes = classes
+        num_classes = self.num_classes = classes.num_classes
+        self.free_label = classes.free_label
         self.use_camera_mask = use_camera_mask
         self.confusion = torch.zeros((num_classes, num_classes), dtype=torch.float64)
         self.num_frames = 0
@@ -77,11 +73,7 @@ class OccupancyMetrics:
     def compute(self) -> dict:
         iou = self.per_class_iou()
         occupied = [i for i in range(self.num_classes) if i != self.free_label]
-        names = (
-            OCC3D_CLASSES
-            if self.num_classes == len(OCC3D_CLASSES)
-            else [str(i) for i in range(self.num_classes)]
-        )
+        names = self.classes.names
         return {
             "mIoU": float(np.nanmean(iou[occupied])) * 100.0,
             "geometry_IoU": self.geometry_iou() * 100.0,
@@ -104,12 +96,33 @@ def format_metrics(result: dict) -> str:
     lines.append(f"frames: {result['num_frames']}")
     fused = result.get("neural_map")
     if fused:
-        lines += ["", "With the neural map (each scene's predictions fused over time):"]
+        source = _VARIANCE_NAMES.get(fused.get("variance_from"), "the confidence head")
+        lines += [
+            "",
+            "With the neural map (each scene's predictions fused over time,"
+            f" variance from {source}):",
+        ]
         lines.append(format_metrics(fused))
-        lines.append(f"unknown voxels (scored as free): {fused['unknown_fraction'] * 100:.1f}%")
-        for key in ("mIoU", "geometry_IoU", "RayIoU"):
-            if key in fused:
-                lines.append(
-                    f"{key}: {result[key]:.2f} -> {fused[key]:.2f} ({fused[key] - result[key]:+.2f})"
-                )
+        lines += _fused_summary(result, fused)
+    for key in sorted(k for k in result if k.startswith("neural_map_")):
+        other = result[key]
+        lines += [
+            "",
+            f"With the neural map, variance from {_VARIANCE_NAMES[other['variance_from']]}:",
+        ]
+        lines += _fused_summary(result, other)
     return "\n".join(lines)
+
+
+_VARIANCE_NAMES = {"confidence": "the confidence head", "class_prob": "the class probability"}
+
+
+def _fused_summary(single: dict, fused: dict) -> list[str]:
+    """Unknown share and the change from single-frame scores."""
+    lines = [f"unknown voxels (scored as free): {fused['unknown_fraction'] * 100:.1f}%"]
+    for key in ("mIoU", "geometry_IoU", "RayIoU"):
+        if key in fused:
+            lines.append(
+                f"{key}: {single[key]:.2f} -> {fused[key]:.2f} ({fused[key] - single[key]:+.2f})"
+            )
+    return lines

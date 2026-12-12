@@ -23,6 +23,12 @@ every camera of every keyframe that sees a point:
    - *camera z-buffer*: its depth is within a tolerance of the nearest point
      projecting to the same z-buffer cell (the scene's static points plus
      that keyframe's dynamic points), which handles camera parallax.
+   - *surfels* (``visibility="surfels"``, the default): the same points as
+     oriented discs (:mod:`minkocc.surfels`), so a ray cannot pass between
+     sparse points, e.g. on a car beside the ego vehicle that the scan barely
+     sampled, to the wall behind it. A keyframe ignores the discs its own scan
+     saw through (objects that have left). The own-frame votes of step 1 use
+     the keyframe's own points as discs too.
 3. **Voxel labels.** A target voxel takes the confidence-weighted majority of
    its points' votes if enough votes agree (:func:`voxel_semantics`).
 
@@ -34,39 +40,35 @@ torch tensors on any device; the build script runs it per scene.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 
-from .constants import FREE_LABEL, IGNORE_LABEL, OCC3D_CLASSES
+from .constants import IGNORE_LABEL
 from .geometry import GridSpec
-
-NUM_VOTE_CLASSES = FREE_LABEL  # Occ3D classes 0-16 (a LiDAR point is never free)
-
-MOVABLE_CLASSES: tuple[str, ...] = (
-    "bicycle",
-    "bus",
-    "car",
-    "construction_vehicle",
-    "motorcycle",
-    "pedestrian",
-    "trailer",
-    "truck",
-)
-MOVABLE = np.zeros(NUM_VOTE_CLASSES, dtype=bool)
-MOVABLE[[OCC3D_CLASSES.index(c) for c in MOVABLE_CLASSES]] = True
+from .surfels import SurfelConfig, Surfels, make_surfels, render_front
+from .taxonomy import OCC3D, Taxonomy
 
 
 @dataclass
 class VoteConfig:
+    # The classes a point can vote for (ids 0 .. num_classes - 1; a LiDAR point is
+    # never free) and which of them are movable. Defaults: Occ3D's list; use
+    # :meth:`for_classes` for the run's own (``classes:`` in the config).
+    num_classes: int = OCC3D.num_occupied
+    movable: tuple[int, ...] = tuple(int(i) for i in np.flatnonzero(OCC3D.movable_mask()))
     window: int = 0  # keyframes on each side whose cameras vote for a point; 0 = whole scene
     min_depth: float = 1.0  # metres in front of the camera
     max_depth: float = 50.0  # farther points do not vote (small, unreliable masks)
     depth_tol: float = 0.3  # visible if depth <= z-buffer + depth_tol + depth_tol_ratio * depth
     depth_tol_ratio: float = 0.03
     zbuffer_cell: int = 2  # z-buffer cell size in label-map pixels (fills gaps between points)
+    # "surfels": the occluding points are also rendered as discs, so rays cannot
+    # pass between them; "points": the point z-buffer alone.
+    visibility: str = "surfels"
+    surfels: SurfelConfig = field(default_factory=SurfelConfig)
     # LiDAR range-image visibility (scene votes): bins of the keyframe's scan.
     range_test: bool = True
     range_el_res: float = 1.4  # degrees (about the nuScenes ring spacing)
@@ -91,6 +93,24 @@ class VoteConfig:
     parked_min_support: int = 3
     parked_tol: float = 0.5  # metres (+ range_tol_ratio * range) around the point's range
 
+    @classmethod
+    def for_classes(cls, classes: Taxonomy, **kwargs) -> VoteConfig:
+        return cls(
+            num_classes=classes.num_occupied,
+            movable=tuple(int(i) for i in np.flatnonzero(classes.movable_mask())),
+            **kwargs,
+        )
+
+    def __post_init__(self):
+        if self.visibility not in ("surfels", "points"):
+            raise ValueError(f"visibility must be 'surfels' or 'points', not {self.visibility!r}")
+
+    def movable_mask(self) -> np.ndarray:
+        """(num_classes,) bool."""
+        mask = np.zeros(self.num_classes, dtype=bool)
+        mask[list(self.movable)] = True
+        return mask
+
 
 @dataclass
 class CameraView:
@@ -99,7 +119,7 @@ class CameraView:
     img_from_scene: (
         torch.Tensor
     )  # (4, 4) scene frame -> [u z, v z, z, 1], pixel centres at integers
-    label: torch.Tensor  # (H, W) uint8: Occ3D class 0-16, 254 sky, 255 no label
+    label: torch.Tensor  # (H, W) uint8: a class id, 254 sky, 255 no label
     conf: torch.Tensor  # (H, W) float32 in [0, 1]
     edge: torch.Tensor  # (H, W) bool: a different label in the 3x3 neighbourhood
 
@@ -132,12 +152,17 @@ def _project(m: torch.Tensor, pts: torch.Tensor):
 
 
 def view_votes(
-    points: torch.Tensor, view: CameraView, occluders: torch.Tensor, cfg: VoteConfig
+    points: torch.Tensor,
+    view: CameraView,
+    occluders: torch.Tensor,
+    cfg: VoteConfig,
+    surfels: Surfels | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Visible points of one view and the label each sees.
 
     Returns ``(point index, class, confidence)`` for every point that is in
-    the image, in range, not occluded and lands on a labelled pixel.
+    the image, in range, not occluded (by ``occluders`` or, if given, by
+    ``surfels``) and lands on a labelled pixel.
     """
     h, w = view.label.shape
     s = cfg.zbuffer_cell
@@ -155,11 +180,17 @@ def view_votes(
     ok = in_image(u, v, d) & (d <= cfg.max_depth)
     idx = torch.nonzero(ok).flatten()
     u, v, d = u[idx], v[idx], d[idx]
-    visible = d <= zbuf[(v // s) * wz + u // s] + cfg.depth_tol + cfg.depth_tol_ratio * d
+    front = zbuf[(v // s) * wz + u // s]
+    if surfels is not None and len(surfels):
+        discs = render_front(
+            surfels, view.img_from_scene, h, w, cfg.surfels, cfg.min_depth, cfg.max_depth
+        )
+        front = torch.minimum(front, discs[v * w + u])
+    visible = d <= front + cfg.depth_tol + cfg.depth_tol_ratio * d
     idx, u, v = idx[visible], u[visible], v[visible]
     label = view.label[v, u].long()
     conf = view.conf[v, u] * torch.where(view.edge[v, u], cfg.edge_weight, 1.0)
-    keep = (label < NUM_VOTE_CLASSES) & (conf > 0)
+    keep = (label < cfg.num_classes) & (conf > 0)
     return idx[keep], label[keep], conf[keep]
 
 
@@ -214,18 +245,36 @@ def range_visible(ri: RangeImage, pts: torch.Tensor, cfg: VoteConfig) -> torch.T
     return r <= reach + cfg.range_tol + cfg.range_tol_ratio * r
 
 
+def seen_through(ri: RangeImage, pts: torch.Tensor, cfg: VoteConfig) -> torch.Tensor:
+    """(N,) bool: the scan's beams passed clearly beyond the point, in its bin and
+    in the bins just above and below (so the place was empty at that moment)."""
+    n_el, _ = ri.ranges.shape
+    r, ei, ai, _ = _bins(pts, ri.origin, cfg)
+    inside = (ei >= 0) & (ei < n_el)
+    out = torch.zeros(len(pts), dtype=torch.bool, device=pts.device)
+    e, a, rr = ei[inside], ai[inside], r[inside]
+    reach = torch.stack([ri.ranges[(e + k).clamp(0, n_el - 1), a] for k in (-1, 0, 1)])
+    tol = cfg.range_tol + cfg.range_tol_ratio * rr
+    out[inside] = torch.isfinite(ri.ranges[e, a]) & (reach.amin(dim=0) > rr + tol)
+    return out
+
+
 def _add_votes(hist: torch.Tensor, idx, label, conf) -> None:
     hist.index_put_((idx, label), conf, accumulate=True)
 
 
 def own_frame_votes(
-    points: torch.Tensor, views: Sequence[CameraView | None], cfg: VoteConfig
+    points: torch.Tensor,
+    views: Sequence[CameraView | None],
+    cfg: VoteConfig,
+    surfels: Surfels | None = None,
 ) -> torch.Tensor:
-    """(N, 17) votes for one keyframe's points from that keyframe's cameras."""
-    hist = torch.zeros(len(points), NUM_VOTE_CLASSES, device=points.device)
+    """(N, num_classes) votes for one keyframe's points from that keyframe's cameras
+    (occluded by the points themselves and, if given, by ``surfels``)."""
+    hist = torch.zeros(len(points), cfg.num_classes, device=points.device)
     for view in views:
         if view is not None:
-            _add_votes(hist, *view_votes(points, view, points, cfg))
+            _add_votes(hist, *view_votes(points, view, points, cfg, surfels))
     return hist
 
 
@@ -236,8 +285,9 @@ def scene_votes(
     dynamic_points: Sequence[torch.Tensor],
     cfg: VoteConfig,
     range_images: Sequence[RangeImage] | None = None,
+    surfels: Callable[[int], Surfels] | None = None,
 ) -> torch.Tensor:
-    """(M, 17) votes for the static points of a scene from every keyframe's cameras.
+    """(M, num_classes) votes for the static points of a scene from every keyframe's cameras.
 
     Args:
         points: (M, 3) static points of all keyframes, scene frame.
@@ -246,8 +296,10 @@ def scene_votes(
         dynamic_points: per keyframe, its dynamic points (scene frame), which
             occlude at that keyframe only.
         range_images: per keyframe, its LiDAR range image (``cfg.range_test``).
+        surfels: keyframe index -> the discs that occlude at that keyframe
+            (``cfg.visibility == "surfels"``).
     """
-    hist = torch.zeros(len(points), NUM_VOTE_CLASSES, device=points.device)
+    hist = torch.zeros(len(points), cfg.num_classes, device=points.device)
     all_idx = torch.arange(len(points), device=points.device)
     for f, frame_views in enumerate(views):
         if all(v is None for v in frame_views):
@@ -260,19 +312,20 @@ def scene_votes(
             sel = sel[range_visible(range_images[f], points[sel], cfg)]
         pts = points[sel]
         occluders = torch.cat([pts, dynamic_points[f]])
+        discs = surfels(f) if surfels is not None else None
         for view in frame_views:
             if view is not None:
-                idx, label, conf = view_votes(pts, view, occluders, cfg)
+                idx, label, conf = view_votes(pts, view, occluders, cfg, discs)
                 _add_votes(hist, sel[idx], label, conf)
     return hist
 
 
-def movable_points(votes: torch.Tensor | np.ndarray) -> np.ndarray:
+def movable_points(votes: torch.Tensor | np.ndarray, cfg: VoteConfig) -> np.ndarray:
     """(N,) bool: points whose winning vote is a movable class."""
     votes = torch.as_tensor(votes)
     best = votes.argmax(dim=1).cpu().numpy()
     has = (votes.sum(dim=1) > 0).cpu().numpy()
-    return MOVABLE[best] & has
+    return cfg.movable_mask()[best] & has
 
 
 def spread_movable(
@@ -397,7 +450,7 @@ def lift_scene(
         origin: (3,) global position of the scene frame's origin (keeps float32
             coordinates small).
 
-    Returns one (N_f, 17) float32 vote array per keyframe, aligned with
+    Returns one (N_f, num_classes) float32 vote array per keyframe, aligned with
     ``Frame.points``: dynamic points keep their own-frame votes, static points
     get the scene votes.
     """
@@ -407,14 +460,19 @@ def lift_scene(
         return torch.as_tensor(p - origin, dtype=torch.float32, device=device)
 
     pts = [to_scene(f.points) for f in frames]
-    own = [own_frame_votes(p, v, cfg) for p, v in zip(pts, views)]
+    use_surfels = cfg.visibility == "surfels"
+    drop_seen = use_surfels and cfg.surfels.drop_seen_through
+    own = [
+        own_frame_votes(p, v, cfg, make_surfels(p, cfg.surfels) if use_surfels else None)
+        for p, v in zip(pts, views)
+    ]
     ranges = None
-    if cfg.range_test or (semantic_dynamics and cfg.parked_min_support > 0):
+    if cfg.range_test or drop_seen or (semantic_dynamics and cfg.parked_min_support > 0):
         ranges = [make_range_image(p, f.sensor_origin - origin, cfg) for p, f in zip(pts, frames)]
     if semantic_dynamics:
         for f, h in zip(frames, own):
             voted = (h.sum(dim=1) > 0).cpu().numpy()
-            f.movable = spread_movable(f.points, movable_points(h), voted, cfg.movable_radius)
+            f.movable = spread_movable(f.points, movable_points(h, cfg), voted, cfg.movable_radius)
         if cfg.parked_min_support > 0:
             parked = parked_points(pts, [f.movable for f in frames], ranges, cfg)
             for f, p in zip(frames, parked):
@@ -425,13 +483,26 @@ def lift_scene(
     source = torch.cat(
         [torch.full((int((~d).sum()),), k, device=device) for k, d in enumerate(dynamic)]
     )
+    dynamic_pts = [p[d] for p, d in zip(pts, dynamic)]
+    surfels = None
+    if use_surfels:
+        static_surfels = make_surfels(static_pts, cfg.surfels)
+
+        def surfels(f: int) -> Surfels:
+            """Keyframe f: the static discs its scan did not see through, and its own movers."""
+            s = static_surfels
+            if drop_seen:
+                s = s.select(~seen_through(ranges[f], s.centre, cfg))
+            return Surfels.cat([s, make_surfels(dynamic_pts[f], cfg.surfels)])
+
     scene = scene_votes(
         static_pts,
         source,
         views,
-        [p[d] for p, d in zip(pts, dynamic)],
+        dynamic_pts,
         cfg,
         ranges if cfg.range_test else None,
+        surfels,
     )
     out, start = [], 0
     for h, d in zip(own, dynamic):
@@ -459,7 +530,9 @@ def frame_views(info: dict, cfg, origin: np.ndarray, device="cpu") -> list[Camer
     global_from_scene = make_pose(np.eye(3), np.asarray(origin, dtype=np.float64))
     views: list[CameraView | None] = []
     for cam in dcfg.cameras:
-        loaded = load_label_map(sup2d_path(dcfg, info, cam), dcfg.sup2d_label_space, hw)
+        loaded = load_label_map(
+            sup2d_path(dcfg, info, cam), dcfg.sup2d_label_space, hw, cfg.classes
+        )
         if loaded is None:
             views.append(None)
             continue

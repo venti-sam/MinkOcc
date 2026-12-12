@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from minkocc.config import load_config
-from minkocc.constants import FREE_LABEL, OCC3D_CLASSES
+from minkocc.constants import FREE_LABEL, OCC3D_CLASSES, STATE_FREE, STATE_OCCUPIED
 from minkocc.data.supervision2d import save_label_map
 from minkocc.geometry import GridSpec, apply_transform, invert_pose, make_pose
 
@@ -154,6 +154,7 @@ def make_test_config(root, **overrides):
         "data.num_workers=0",
         f"grid.range_min=[{GRID.range_min[0]}, {GRID.range_min[1]}, {GRID.range_min[2]}]",
         f"grid.shape=[{GRID.shape[0]}, {GRID.shape[1]}, {GRID.shape[2]}]",
+        "model.image.backbone=resnet",
         "model.image.depth=18",
         "model.image.pretrained=''",
         "model.image.fpn_channels=16",
@@ -176,3 +177,15 @@ def make_test_config(root, **overrides):
     ]
     sets += [f"{k}={v}" for k, v in overrides.items()]
     return load_config(None, sets)
+
+
+@pytest.fixture()
+def lidar_targets(synthetic_root):
+    sem = scene_semantics()
+    state = np.where(sem != FREE_LABEL, STATE_OCCUPIED, STATE_FREE).astype(np.uint8)
+    for f in range(4):
+        os.makedirs(synthetic_root / f"lidar_targets/scene-{f // 2:04d}", exist_ok=True)
+        np.savez_compressed(
+            synthetic_root / f"lidar_targets/scene-{f // 2:04d}/tok{f}.npz", state=state
+        )
+    return synthetic_root

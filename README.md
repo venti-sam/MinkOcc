@@ -28,7 +28,9 @@ to complete it:
   reached. Window attention refines the stride-4 level;
 * **deformable camera attention** at the input, in the bottleneck and before
   the class head, weighted by a depth head that LiDAR supervises for free;
-* a **confidence head** says how sure each voxel's class is.
+* a **confidence head** says how sure each voxel's class is;
+* the images go through a **DINOv3 ViT-B/16** (self-supervised, so no human
+  labels behind the image features either) with a small feature pyramid.
 
 **Memory outside the network: a 3D neural map.** After AME-2
 ([arXiv 2601.08485](https://arxiv.org/abs/2601.08485)), predictions are
@@ -43,9 +45,11 @@ MinkOcc-Zero computes the same function as the sparse-convolutional network
 (the attention is zero-initialised), so that ablation is clean.
 
 **Status.** Everything is tested on synthetic data with known geometry
-(`pytest`, CPU), and the costs are measured on a GPU. **Nothing here has been
-trained on real data yet**: no accuracy number exists for this code, and the
-thresholds of the target builder and the neural map are untuned. See
+(`pytest`, CPU), and the costs are measured on a GPU. Every stage has run on
+two real nuScenes scenes (pseudo-labels, targets, the alignment check and
+both training phases). **No model has been trained yet**: no accuracy number
+exists for this code, and the thresholds of the target builder and the
+neural map are untuned. See
 [docs/training.md](docs/training.md#what-has-not-been-verified).
 
 ```
@@ -77,7 +81,7 @@ docs/                  conventions, data preparation, training notes
 Python 3.10+, PyTorch 2.1+. No compiled extensions are needed.
 
 ```bash
-pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for wandb
+pip install -e ".[data,dev]"          # + ".[pseudo]" for 2D pseudo-labels, ".[logging]" for W&B and TensorBoard
 pytest                                 # several minutes on CPU; pytest tests/test_neural_map.py runs one file
 ```
 
@@ -137,12 +141,16 @@ minkocc-train configs/minkocc_zero.yaml
 torchrun --nproc_per_node 8 -m minkocc.cli.train configs/minkocc_zero.yaml
 minkocc-train configs/minkocc_zero.yaml train.lr=2e-4 data.batch_size=1   # dotted overrides
 minkocc-train configs/minkocc_zero.yaml --resume auto
+docker/train.sh configs/minkocc_zero.yaml          # from the host: detached in the container, resumable
+docker/tensorboard.sh                              # charts at http://localhost:6006
 
 minkocc-eval configs/minkocc_zero.yaml work_dirs/minkocc_zero/latest.pth
 ```
 
-Each run writes `config.yaml` (the resolved config), `train.log`, `log.jsonl`
-and checkpoints to `train.work_dir`. Evaluation reports the standard Occ3D
+Each run writes `config.yaml` (the resolved config), `train.log`, `log.jsonl`,
+TensorBoard logs and checkpoints (`best.pth` for the best val mIoU) to
+`train.work_dir`, and to Weights & Biases once you have run `wandb login`
+([docs/training.md](docs/training.md#tracking), "Tracking"). Evaluation reports the standard Occ3D
 mIoU (camera-mask voxels, for prediction and ground truth alike), geometry
 IoU and RayIoU (SparseOcc protocol), frame by frame. With
 `eval.neural_map.enabled` (on in `minkocc_zero.yaml`) it then reports the
@@ -158,10 +166,18 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 |:--|:--|
 | `minkocc_zero.yaml` | **The main line.** No human labels: LiDAR geometry, voted classes, rendering, depth, confidence, then an EMA teacher. Transformer bottleneck, deformable fusion, neural map at evaluation. |
 | `minkocc_zero_mini.yaml` | The same on nuScenes-mini, small and short, for debugging. |
+| `ablations/resnet50.yaml` | The paper's image backbone: an ImageNet ResNet-50 instead of the DINOv3 ViT-B/16. |
+| `ablations/paper_optimizer.yaml` | The paper's optimizer (Adam, no weight decay, one rate for the whole image backbone) instead of the usual ViT fine-tuning recipe. |
 | `ablations/sparse_conv.yaml` | No attention among voxels: the generative sparse U-Net alone. |
+| `ablations/depth_cue.yaml` | The depth head's reading of each voxel before the keep-or-drop decision of the 1.6, 0.8 and 0.4 m decoder levels. |
+| `ablations/keep_recall.yaml` | Keep thresholds of the coarse decoder levels set from the target voxels (recall 99.5 / 99 / 98%) instead of p = 0.5. |
+| `ablations/target_depth.yaml` | The depth head also learns from the accumulated LiDAR target. |
+| `ablations/camera_s4.yaml` | Camera attention at the 1.6 m decoder level too. |
+| `ablations/fine_decisions.yaml` | All four of the above together. |
 | `ablations/point_fusion.yaml` | The paper's per-point camera fusion, no depth head. |
 | `ablations/sweeps5.yaml` | Five LiDAR sweeps as input instead of one keyframe. |
 | `ablations/no_self_training.yaml` | No EMA teacher. |
+| `ablations/point_visibility.yaml` | Targets voted with the point z-buffer alone, without surfels (the targets built before them). |
 | `labelled/semi10.yaml` | 10% of the scenes with Occ3D labels (the paper's setting, with the protocol fixes). |
 | `labelled/semi10_teacher.yaml` | The above plus mean-teacher 3D pseudo-labels. |
 | `labelled/semi10_paper.yaml` | The paper's two-stage protocol and architecture. |
@@ -174,9 +190,14 @@ Ablations that are one switch need no file:
 minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.enabled=false   # single-frame only
 minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.stochastic=false
 minkocc-train configs/minkocc_zero.yaml model.confidence=false train.work_dir=work_dirs/ablations/no_confidence
+minkocc-train configs/minkocc_zero.yaml model.image.frozen=true train.work_dir=work_dirs/ablations/frozen_backbone
+minkocc-train configs/minkocc_zero.yaml model.image.name=vit_small_patch16_dinov3.lvd1689m train.work_dir=work_dirs/ablations/vit_small
 ```
 
 How each setting relates to the paper is in [docs/training.md](docs/training.md).
+
+The class list is a config section too (`classes:`, Occ3D-nuScenes by default): names, which
+classes move, and the prompts of the 2D pseudo-labeller. See [docs/data.md](docs/data.md#classes).
 
 ## Conventions
 
@@ -195,14 +216,23 @@ synthetic scene of full Occ3D size (6 cameras at 384x704, about 31k LiDAR
 points, 50k occupied voxels), with the decoder pruning as a trained one
 would. On an RTX 5080:
 
-| Config | Inference, 1 frame | Training step, batch 2 | with `train.amp=true` | Occupied voxels the decoder can reach |
+| Config | Inference, 1 frame | Training step, batch 2 | with `train.amp=false` | Occupied voxels the decoder can reach |
 |:--|:--|:--|:--|:--|
-| `minkocc_zero` | 104-106 ms | 420-435 ms, 6.2 GiB | 340 ms, 5.4 GiB | 100% |
-| `ablations/sparse_conv` | 98-105 ms | 355-385 ms, 5.0 GiB | 300 ms, 4.4 GiB | 73% |
-| `ablations/point_fusion` | 92 ms | 315 ms, 4.2 GiB | 240 ms, 3.4 GiB | 100% |
+| `minkocc_zero` (DINOv3 ViT-B/16) | 119 ms | 486 ms, 6.9 GiB | 1063 ms, 7.4 GiB | 100% |
+| ... `model.image.frozen=true` | 117 ms | 327 ms, 5.2 GiB | 543 ms, 5.9 GiB | 100% |
+| ... `model.image.name=vit_small_patch16_dinov3.lvd1689m` | 104 ms | 350 ms, 5.3 GiB | 565 ms, 5.9 GiB | 100% |
+| `ablations/resnet50` | 102 ms | 352 ms, 5.4 GiB | 432 ms, 6.2 GiB | 100% |
+| `ablations/sparse_conv` | 109 ms | 439 ms, 5.9 GiB | not measured | 73% |
+| `ablations/point_fusion` | 108 ms | 382 ms, 4.9 GiB | not measured | 100% |
 
-The image encoder takes 16 ms of an inference frame and one neural map
-update 9 ms. The last column is the point of the transformer bottleneck:
+Mixed precision is the default (`train.amp`): the ViT needs it. Real frames
+are heavier than this scene. On two nuScenes scenes a `minkocc_zero` step
+took 0.6 s (0.75 s with the teacher) and the 16 GB card peaked at 13 GB; see
+[docs/training.md](docs/training.md#image-backbone).
+
+The image encoder takes 27 ms of an inference frame (10 ms with the
+ResNet-50) and one neural map update 9.5 ms. The last column is the point of
+the transformer bottleneck:
 with sparse convolutions alone the decoder only grows voxels next to ones it
 has, and on this scene 27% of the occupied voxels are never even candidates
 (road and walls beyond the LiDAR returns). It is a property of the

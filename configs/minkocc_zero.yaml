@@ -29,14 +29,16 @@ _base_: base.yaml
 
 data:
   labelled_ratio: 0.0               # no split file: nothing is labelled
-  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero_surfels
 
 loss:
   class_weights:
-    counts_file: data/nuscenes/minkocc/class_counts_zero.json
+    counts_file: data/nuscenes/minkocc/class_counts_zero_surfels.json
 
 train:
   work_dir: work_dirs/minkocc_zero
+  tracking:
+    wandb_project: minkocc          # W&B, online once `wandb login` was run (docs/training.md, "Tracking")
   teacher:
     momentum: 0.999
     threshold: 0.7
@@ -60,3 +62,4 @@ train:
 eval:
   neural_map:
     enabled: true
+    variance_from: [confidence, class_prob]  # is the confidence head a better variance than the class probability?

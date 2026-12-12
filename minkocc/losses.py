@@ -20,7 +20,6 @@ import torch.nn.functional as F
 
 from .config import Config, PhaseConfig
 from .constants import (
-    FREE_LABEL,
     IGNORE_LABEL,
     SKY_LABEL,
     STATE_FREE,
@@ -37,17 +36,23 @@ from .targets import Targets, lookup_grid, pool_grid
 # ---------------------------------------------------------------------------
 
 
-def effective_number_weights(counts, beta: float) -> np.ndarray:
+def effective_number_weights(counts, beta: float, min_count: float = 0.0) -> np.ndarray:
     """Class-balanced weights (Cui et al. 2019): (1 - beta) / (1 - beta ** n_c).
 
     Normalised to mean 1 over classes with a non-zero count; absent classes get 0.
     With raw voxel counts in the millions every class saturates and the weights
     are uniform unless beta is very close to 1, hence the per-frame counts and
     beta = 0.999 default (the paper's beta = 0.9 does not say how n_c is scaled).
+
+    The weight grows without bound as ``n_c`` goes to 0 (n = 0.005 voxels per
+    frame weighs 2000 times a class of 10), so a class below ``min_count`` is
+    treated as absent. Zero-label targets hit this: the 2D segmenter almost
+    never finds a trailer, and without the floor those few voxels would carry
+    nearly all of the weight.
     """
     counts = np.asarray(counts, dtype=np.float64)
     w = np.zeros_like(counts)
-    present = counts > 0
+    present = (counts > 0) & (counts >= min_count)
     w[present] = (1.0 - beta) / (1.0 - np.power(beta, counts[present]))
     if present.any():
         w[present] /= w[present].mean()
@@ -81,16 +86,16 @@ def compute_lidar_class_counts(target_paths: list[str], num_classes: int) -> dic
     skipped) and ray-cast free voxels under ``free``.
     """
     total = np.zeros(num_classes, dtype=np.float64)
+    free = num_classes - 1  # the free class is always the last
     used = 0
     for path in target_paths:
         with np.load(path) as d:
             if "semantics" not in d:
                 continue
             state, sem = d["state"], d["semantics"]
-        occ = sem[(state == STATE_OCCUPIED) & (sem < FREE_LABEL)]
-        total[:FREE_LABEL] += np.bincount(occ.reshape(-1), minlength=FREE_LABEL)[:FREE_LABEL]
-        if num_classes > FREE_LABEL:
-            total[FREE_LABEL] += float((state == STATE_FREE).sum())
+        occ = sem[(state == STATE_OCCUPIED) & (sem < free)]
+        total[:free] += np.bincount(occ.reshape(-1), minlength=free)[:free]
+        total[free] += float((state == STATE_FREE).sum())
         used += 1
     if used == 0:
         raise FileNotFoundError(
@@ -128,7 +133,8 @@ def load_class_weights(cfg: Config) -> torch.Tensor | None:
         )
     with open(cw.counts_file) as f:
         counts = json.load(f)["counts"]
-    return torch.tensor(effective_number_weights(counts, cw.beta), dtype=torch.float32)
+    weights = effective_number_weights(counts, cw.beta, cw.min_count)
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -220,9 +226,10 @@ def voxel_render_inputs(out: OccOutput):
     A voxel the head calls "free" is transparent, matching inference where
     such voxels are dropped.
     """
+    free = out.logits.shape[1] - 1  # the free class is always the last
     probs = out.logits.float().softmax(dim=1)
-    opacity = torch.sigmoid(out.occ_logits.float()) * (1.0 - probs[:, FREE_LABEL])
-    occupied_probs = out.logits[:, :FREE_LABEL].float().softmax(dim=1)
+    opacity = torch.sigmoid(out.occ_logits.float()) * (1.0 - probs[:, free])
+    occupied_probs = out.logits[:, :free].float().softmax(dim=1)
     return opacity, occupied_probs
 
 
@@ -277,7 +284,7 @@ def render_loss(
             step=rcfg.step,
         )
         lab, conf = torch.cat(labels), torch.cat(confs)
-        solid = lab < FREE_LABEL
+        solid = lab < cfg.classes.free_label
         sky = lab == SKY_LABEL
         cov = res.coverage.clamp(1e-6, 1 - 1e-6)
         # Semantic term on pixels whose ray hits something.

@@ -18,7 +18,7 @@ import torch
 from torch.utils.data import Dataset
 
 from ..config import Config
-from ..constants import FREE_LABEL, IGNORE_LABEL, STATE_UNKNOWN
+from ..constants import IGNORE_LABEL, STATE_OCCUPIED, STATE_UNKNOWN
 from ..geometry import (
     GridSpec,
     apply_transform,
@@ -313,10 +313,6 @@ class NuScenesOccDataset(Dataset):
                 :3, 3
             ].astype(np.float32),
         }
-        if keyframe is not None:
-            sample["depth_target"] = lidar_depth_map(
-                keyframe, sample["img_from_grid"], (out_h, out_w), self.depth_stride
-            )
 
         # Dense Occ3D labels: only for labelled frames, so unlabelled frames
         # cannot leak 3D labels into training.
@@ -328,7 +324,7 @@ class NuScenesOccDataset(Dataset):
             sample["occ3d_mask_lidar"] = flip_grid(mask_lidar, flip_x, flip_y)
             sample["has_occ3d"] = True
         else:
-            sample["occ3d_semantics"] = np.full(shape, FREE_LABEL, np.uint8)
+            sample["occ3d_semantics"] = np.full(shape, self.cfg.classes.free_label, np.uint8)
             sample["occ3d_mask_camera"] = np.zeros(shape, bool)
             sample["occ3d_mask_lidar"] = np.zeros(shape, bool)
             sample["has_occ3d"] = False
@@ -341,6 +337,22 @@ class NuScenesOccDataset(Dataset):
             if state is not None
             else np.full(shape, STATE_UNKNOWN, np.uint8)
         )
+        if keyframe is not None:
+            depth = lidar_depth_map(
+                keyframe, sample["img_from_grid"], (out_h, out_w), self.depth_stride
+            )
+            if self.cfg.model.depth.from_targets and state is not None:
+                # The accumulated target's nearest occupied voxel along each pixel, where the
+                # keyframe's own returns leave the cell empty (they thin out past 20 m).
+                occupied = np.argwhere(sample["lidar_state"] == STATE_OCCUPIED)
+                filled = lidar_depth_map(
+                    self.grid.index_to_world(occupied),
+                    sample["img_from_grid"],
+                    (out_h, out_w),
+                    self.depth_stride,
+                )
+                depth = np.where(depth > 0, depth, filled)
+            sample["depth_target"] = depth
         # Classes voted from 2D pseudo-labels (zero-label training), 255 = none.
         sample["has_lidar_semantics"] = lidar_sem is not None
         sample["lidar_semantics"] = (
@@ -356,7 +368,7 @@ class NuScenesOccDataset(Dataset):
         if self.load_sup2d:
             for v, cam in enumerate(dcfg.cameras):
                 loaded = load_label_map(
-                    self.sup2d_path(info, cam), dcfg.sup2d_label_space, (h2d, w2d)
+                    self.sup2d_path(info, cam), dcfg.sup2d_label_space, (h2d, w2d), self.cfg.classes
                 )
                 if loaded is not None:
                     labels[v], confs[v] = loaded

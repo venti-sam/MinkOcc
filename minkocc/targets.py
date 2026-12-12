@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import PhaseConfig
-from .constants import FREE_LABEL, IGNORE_LABEL, STATE_FREE, STATE_OCCUPIED, STATE_UNKNOWN
+from .constants import IGNORE_LABEL, STATE_FREE, STATE_OCCUPIED, STATE_UNKNOWN
 
 
 @dataclass
@@ -47,9 +47,9 @@ class Targets:
 
 
 def occ3d_state(
-    semantics: torch.Tensor, mask_camera: torch.Tensor, ignore_unobserved: bool
+    semantics: torch.Tensor, mask_camera: torch.Tensor, ignore_unobserved: bool, *, free_label: int
 ) -> torch.Tensor:
-    state = torch.where(semantics.long() != FREE_LABEL, STATE_OCCUPIED, STATE_FREE).to(torch.uint8)
+    state = torch.where(semantics.long() != free_label, STATE_OCCUPIED, STATE_FREE).to(torch.uint8)
     if ignore_unobserved:
         state = torch.where(mask_camera.bool(), state, torch.full_like(state, STATE_UNKNOWN))
     return state
@@ -64,7 +64,9 @@ def occ3d_semantics(
     return sem
 
 
-def build_targets(batch: dict, phase: PhaseConfig, ignore_unobserved: bool = True) -> Targets:
+def build_targets(
+    batch: dict, phase: PhaseConfig, ignore_unobserved: bool = True, *, free_label: int
+) -> Targets:
     sem3d = batch["occ3d_semantics"]
     shape = sem3d.shape
     device = sem3d.device
@@ -74,7 +76,9 @@ def build_targets(batch: dict, phase: PhaseConfig, ignore_unobserved: bool = Tru
     use_lidar = batch["has_lidar"].to(device) & ~use_occ3d & bool(phase.lidar)
     if use_occ3d.any():
         m = batch["occ3d_mask_camera"][use_occ3d]
-        state[use_occ3d] = occ3d_state(sem3d[use_occ3d], m, ignore_unobserved)
+        state[use_occ3d] = occ3d_state(
+            sem3d[use_occ3d], m, ignore_unobserved, free_label=free_label
+        )
         semantics[use_occ3d] = occ3d_semantics(sem3d[use_occ3d], m, ignore_unobserved)
     if use_lidar.any():
         state[use_lidar] = batch["lidar_state"][use_lidar].to(torch.uint8)
@@ -88,7 +92,7 @@ def build_targets(batch: dict, phase: PhaseConfig, ignore_unobserved: bool = Tru
         semantics[voted] = torch.where(
             st == STATE_OCCUPIED,
             votes,
-            torch.where(st == STATE_FREE, torch.full_like(votes, FREE_LABEL), ignore),
+            torch.where(st == STATE_FREE, torch.full_like(votes, free_label), ignore),
         )
     return Targets(state, semantics, use_occ3d | use_lidar, use_occ3d | voted, voted)
 
