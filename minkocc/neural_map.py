@@ -9,7 +9,8 @@ the map. Here the cells are voxels and hold a class instead of a height.
 Observation
     One frame says at most one thing about each voxel of its ego grid, with a
     variance (:func:`frame_observation`). Voxels the network kept carry its
-    class and a variance from the confidence head, ``1 - P(class is right)``.
+    class and a variance from the confidence head, ``1 - P(class is right)``,
+    or, with ``variance="class_prob"``, from the highest class probability.
     Voxels a LiDAR ray of the frame crossed, and that the network did not
     call occupied, are *free* with a fixed variance. That variance is large
     on purpose: a ray can cross a voxel and still graze a surface inside it
@@ -62,11 +63,11 @@ from dataclasses import dataclass
 
 import torch
 
-from .config import NeuralMapConfig
-from .constants import FREE_LABEL, IGNORE_LABEL, OCC3D_CLASSES
+from .config import VARIANCE_SOURCES, NeuralMapConfig
+from .constants import IGNORE_LABEL
 from .geometry import GridSpec
-from .label_lifting import MOVABLE_CLASSES
 from .lidar_accumulation import raycast_free
+from .taxonomy import Taxonomy
 
 UNKNOWN = IGNORE_LABEL  # label of a voxel nothing is known about
 
@@ -75,7 +76,7 @@ UNKNOWN = IGNORE_LABEL  # label of a voxel nothing is known about
 class Observation:
     """What one frame says about each voxel of its ego grid."""
 
-    label: torch.Tensor  # (X, Y, Z) uint8: a class, FREE_LABEL, or UNKNOWN (not observed)
+    label: torch.Tensor  # (X, Y, Z) uint8: a class, free, or UNKNOWN (not observed)
     var: torch.Tensor  # (X, Y, Z) float32; ``init_var`` where not observed
 
 
@@ -86,18 +87,26 @@ def frame_observation(
     cfg: NeuralMapConfig,
     points: torch.Tensor | None = None,
     origin: torch.Tensor | None = None,
+    variance: str = "confidence",
 ) -> Observation:
     """The observation of sample ``index`` of a model output.
 
     Args:
-        out: :class:`minkocc.models.OccOutput`.
+        out: :class:`minkocc.models.OccOutput` (its last class is free).
+        variance: where the variance of a kept voxel comes from, ``1 - p``:
+            ``"confidence"``, p from the confidence head (the class
+            probability if the model has none); ``"class_prob"``, p the
+            highest class probability.
         points: (P, 3+) LiDAR points of the frame in the grid frame; a fifth
             column is the time lag of extra sweeps, which are not ray-cast
             (their rays did not start at ``origin``).
         origin: (3,) LiDAR position in the grid frame. Without points and
             origin, free space is observed only where the network says so.
     """
+    if variance not in VARIANCE_SOURCES:
+        raise ValueError(f"variance must be one of {VARIANCE_SOURCES}, got {variance!r}")
     device = out.logits.device
+    free_label = out.logits.shape[1] - 1
     label = torch.full(grid.shape, UNKNOWN, dtype=torch.uint8, device=device)
     var = torch.full(grid.shape, cfg.init_var, dtype=torch.float32, device=device)
     c = out.coords
@@ -106,14 +115,14 @@ def frame_observation(
     i, j, k = c[sel, 1:].unbind(dim=1)
     logits = out.logits[sel].float()
     cls = logits.argmax(dim=1)
-    if out.conf_logits is not None:
+    if variance == "confidence" and out.conf_logits is not None:
         right = out.conf_logits[sel].float().sigmoid()
-    else:  # no confidence head: the class probability, which is less calibrated
+    else:  # the class probability, which is less calibrated (it is not trained to be right)
         right = logits.softmax(dim=1).amax(dim=1)
     v = (cfg.init_var * (1.0 - right)).clamp(cfg.min_var, cfg.init_var)
 
-    free = cls == FREE_LABEL
-    label[i[free], j[free], k[free]] = FREE_LABEL
+    free = cls == free_label
+    label[i[free], j[free], k[free]] = free_label
     var[i[free], j[free], k[free]] = v[free]
     if points is not None and origin is not None and len(points):
         pts = points[points[:, 4] == 0] if points.shape[1] > 4 else points
@@ -127,7 +136,7 @@ def frame_observation(
         hit = grid.world_to_index(pts[:, :3].to(device))
         hit = hit[grid.in_bounds(hit)]
         seen[hit[:, 0], hit[:, 1], hit[:, 2]] = False  # a return inside: not empty
-        label[seen] = FREE_LABEL
+        label[seen] = free_label
         var[seen] = var[seen].clamp(max=cfg.free_var)
     occ = ~free  # the network's occupied voxels win over a ray through the same voxel
     label[i[occ], j[occ], k[occ]] = cls[occ].to(torch.uint8)
@@ -188,8 +197,9 @@ class NeuralMap:
     height, which would otherwise be cell boundaries).
     """
 
-    def __init__(self, grid: GridSpec, cfg: NeuralMapConfig, device="cpu"):
+    def __init__(self, grid: GridSpec, cfg: NeuralMapConfig, device="cpu", *, classes: Taxonomy):
         self.grid, self.cfg, self.device = grid, cfg, torch.device(device)
+        self.free_label = classes.free_label
         nx, ny, nz = grid.shape
         half = math.ceil(0.5 * math.hypot(nx, ny)) + cfg.margin_xy
         self.shape = (2 * half, 2 * half, nz + 2 * cfg.margin_z)
@@ -203,7 +213,7 @@ class NeuralMap:
         self._grid_centres = (_cells(grid.shape, self.device).double() + 0.5) * v + lo
         self._map_cells = _cells(self.shape, self.device)
         movable = torch.zeros(256, dtype=torch.bool)
-        movable[[OCC3D_CLASSES.index(c) for c in MOVABLE_CLASSES]] = True
+        movable[[classes.index(c) for c in classes.movable]] = True
         self._movable = movable.to(self.device)
         self.generator = torch.Generator(device=self.device)
         self.reset()
@@ -284,7 +294,7 @@ class NeuralMap:
         if seconds <= 0:
             return
         cfg = self.cfg
-        free = self.label == FREE_LABEL
+        free = self.label == self.free_label
         movable = self._movable[self.label.long()]
         growth = torch.full_like(self.var, cfg.static_growth)
         growth[free] = cfg.free_growth
@@ -330,9 +340,18 @@ class NeuralMap:
 class SequenceFusion:
     """Runs a :class:`NeuralMap` over frames in time order, afresh for each scene."""
 
-    def __init__(self, grid: GridSpec, cfg: NeuralMapConfig, device="cpu"):
-        self.grid, self.cfg = grid, cfg
-        self.map = NeuralMap(grid, cfg, device)
+    def __init__(
+        self,
+        grid: GridSpec,
+        cfg: NeuralMapConfig,
+        device="cpu",
+        variance: str = "confidence",
+        *,
+        classes: Taxonomy,
+    ):
+        self.grid, self.cfg, self.variance = grid, cfg, variance
+        self.free_label = classes.free_label
+        self.map = NeuralMap(grid, cfg, device, classes=classes)
         self.scene: str | None = None
 
     @torch.no_grad()
@@ -350,9 +369,15 @@ class SequenceFusion:
                 self.map.reset()
             self.scene = scene
             obs = frame_observation(
-                out, b, self.grid, self.cfg, batch["points"][b], batch["lidar_origin"][b]
+                out,
+                b,
+                self.grid,
+                self.cfg,
+                batch["points"][b],
+                batch["lidar_origin"][b],
+                self.variance,
             )
             label, _ = self.map.update(obs, batch["global_from_grid"][b], time)
             unknown.append(label == UNKNOWN)
-            labels.append(torch.where(unknown[-1], FREE_LABEL, label).to(torch.uint8))
+            labels.append(torch.where(unknown[-1], self.free_label, label).to(torch.uint8))
         return torch.stack(labels), torch.stack(unknown)

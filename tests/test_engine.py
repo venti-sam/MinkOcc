@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from minkocc.config import load_config
+from minkocc.config import load_config, phase_for_epoch
 from minkocc.constants import FREE_LABEL, IGNORE_LABEL, STATE_FREE, STATE_OCCUPIED
 from minkocc.engine.trainer import Trainer, WarmupCosine
 from minkocc.eval.metrics import OccupancyMetrics
@@ -45,18 +45,6 @@ def test_warmup_cosine():
     assert all(s(i) >= s(i + 1) for i in range(10, 100))
 
 
-@pytest.fixture()
-def lidar_targets(synthetic_root):
-    sem = scene_semantics()
-    state = np.where(sem != FREE_LABEL, STATE_OCCUPIED, STATE_FREE).astype(np.uint8)
-    for f in range(4):
-        os.makedirs(synthetic_root / f"lidar_targets/scene-{f // 2:04d}", exist_ok=True)
-        np.savez_compressed(
-            synthetic_root / f"lidar_targets/scene-{f // 2:04d}/tok{f}.npz", state=state
-        )
-    return synthetic_root
-
-
 def _phases():
     return (
         "train.phases=[{name: warmup, until_epoch: 1, sampler: labelled},"
@@ -78,6 +66,9 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
             "train.eval_interval": 1,
             "train.warmup_iters": 1,
             "train.teacher.threshold": 0.0,
+            "train.tracking.preview_interval": 1,
+            "train.tracking.preview_frames": 1,
+            "train.tracking.preview_train_frames": 1,
             "eval.max_samples": 2,
             "loss.class_weights.type": "effective_number",
             "loss.class_weights.counts_file": str(tmp_path / "counts.json"),
@@ -96,6 +87,16 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
     semi = [r for r in train_logs if r["epoch"] == 2]
     assert all({"bce", "ce3d", "ce3d_teacher", "render_sem", "render_cov"} <= set(r) for r in semi)
     assert all(np.isfinite(r["loss"]) for r in train_logs)
+    assert all({"grad_norm", "time/step_s", "time/eta_h"} <= set(r) for r in train_logs)
+    try:
+        import tensorboard  # noqa: F401
+
+        assert any((work / "tensorboard").iterdir())  # scalars, previews, tables
+    except ImportError:
+        pass
+    images, captions = trainer.train_preview_images()  # camera | Occ3D | pseudo-label | prediction
+    assert list(images) == ["preview/train_fixed_0"] and set(captions) == set(images)
+    assert images["preview/train_fixed_0"].ndim == 3
     counts = json.loads((tmp_path / "counts.json").read_text())
     assert counts["num_frames"] == len(trainer.train_set.labelled_indices)
     assert (work / "latest.pth").exists() and (work / "epoch_2.pth").exists()
@@ -117,6 +118,39 @@ def test_training_run_and_resume(lidar_targets, tmp_path):
     assert resumed.epoch == 2 and resumed.step == 4 and resumed.teacher is not None
     resumed.fit()
     assert torch.load(work / "latest.pth", weights_only=False)["step"] == 6
+
+
+def test_gradient_accumulation(lidar_targets, tmp_path):
+    """Two batches per optimizer step: half the steps, and the same update as
+    one step on the sum of the two batches' gradients."""
+    cfg = make_test_config(
+        lidar_targets,
+        **{
+            "train.work_dir": str(tmp_path / "work"),
+            "train.epochs": 1,
+            "train.max_iters_per_epoch": 3,
+            "train.eval_interval": 0,
+            "train.accumulate": 2,
+            "data.batch_size": 1,
+        },
+    )
+    one_phase = "train.phases=[{name: all, until_epoch: 1, sampler: all}]"
+    cfg = load_config(None, [*_cfg_to_overrides(cfg), one_phase])
+    trainer = Trainer(cfg, device="cpu")
+    assert trainer.schedule.total == 2  # ceil(3 / 2) optimizer steps
+    phase = phase_for_epoch(cfg, 0)
+    batches = iter(trainer.loader)
+    before = [p.detach().clone() for p in trainer.model.parameters()]
+    stats = trainer.train_step(next(batches), phase)
+    assert trainer.step == 0 and trainer.micro == 1 and "grad_norm" not in stats
+    assert all(torch.equal(a, p) for a, p in zip(before, trainer.model.parameters()))
+    stats = trainer.train_step(next(batches), phase)
+    assert trainer.step == 1 and trainer.micro == 0 and "grad_norm" in stats
+    assert any(not torch.equal(a, p) for a, p in zip(before, trainer.model.parameters()))
+    # The third batch is flushed at the end of the epoch.
+    trainer.epoch = 0
+    trainer.train_epoch()
+    assert trainer.micro == 0 and trainer.step == 3
 
 
 @pytest.fixture()

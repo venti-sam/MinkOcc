@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from minkocc.config import load_config
-from minkocc.constants import FREE_LABEL, IGNORE_LABEL, OCC3D_COLORS, SKY_LABEL, STATE_OCCUPIED
+from minkocc.constants import IGNORE_LABEL, SKY_LABEL, STATE_OCCUPIED
 from minkocc.data import NuScenesOccDataset, grid_spec_from_config
 from minkocc.data.augment import IMAGENET_MEAN, IMAGENET_STD
 from minkocc.geometry import pixel_rays, project_points, scale_intrinsics
@@ -42,37 +42,37 @@ from minkocc.rendering import render_rays
 SHIFTS = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
 
 
-def reference_grid(sample: dict, reference: str) -> np.ndarray:
-    """(X, Y, Z) uint8 class per voxel: FREE_LABEL where empty, IGNORE_LABEL
+def reference_grid(sample: dict, reference: str, free: int) -> np.ndarray:
+    """(X, Y, Z) uint8 class per voxel: ``free`` where empty, IGNORE_LABEL
     where occupied without a class (unsure votes)."""
     if reference == "occ3d":
         return sample["occ3d_semantics"]
     occupied = sample["lidar_state"] == STATE_OCCUPIED
-    out = np.full(occupied.shape, FREE_LABEL, np.uint8)
+    out = np.full(occupied.shape, free, np.uint8)
     out[occupied] = sample["lidar_semantics"][occupied]
     return out
 
 
-def lidar_overlap(sem: np.ndarray, sample: dict, grid) -> dict[tuple[int, int], float]:
+def lidar_overlap(sem: np.ndarray, sample: dict, grid, free: int) -> dict[tuple[int, int], float]:
     ijk = grid.world_to_index(sample["points"][:, :3])
     out = {}
     for dx, dy in SHIFTS:
         q = ijk + np.array([dx, dy, 0])
         ok = grid.in_bounds(q)
-        hit = sem[q[ok, 0], q[ok, 1], q[ok, 2]] != FREE_LABEL
+        hit = sem[q[ok, 0], q[ok, 1], q[ok, 2]] != free
         out[(dx, dy)] = float(hit.mean()) if ok.any() else float("nan")
     return out
 
 
 def render_reference(
-    ref: np.ndarray, sample: dict, view: int, grid, downsample: int, device
+    ref: np.ndarray, sample: dict, view: int, grid, downsample: int, device, free: int
 ) -> np.ndarray:
     sem = torch.from_numpy(ref.astype(np.int64)).to(device)
-    occ = torch.nonzero(sem != FREE_LABEL)
+    occ = torch.nonzero(sem != free)
     cls = sem[occ[:, 0], occ[:, 1], occ[:, 2]]
-    known = cls < FREE_LABEL  # occupied voxels without a class block rays but have no colour
-    probs = torch.zeros(len(occ), FREE_LABEL, device=device)
-    probs[known] = torch.nn.functional.one_hot(cls[known], FREE_LABEL).float()
+    known = cls < free  # occupied voxels without a class block rays but have no colour
+    probs = torch.zeros(len(occ), free, device=device)
+    probs[known] = torch.nn.functional.one_hot(cls[known], free).float()
     h, w = sample["sup2d_label"].shape[1:]
     vv, uu = torch.meshgrid(
         torch.arange(h, device=device), torch.arange(w, device=device), indexing="ij"
@@ -97,9 +97,9 @@ def render_reference(
     return label.reshape(h, w).cpu().numpy().astype(np.uint8)
 
 
-def colorize(label: np.ndarray) -> np.ndarray:
+def colorize(label: np.ndarray, palette: np.ndarray) -> np.ndarray:
     lut = np.zeros((256, 3), np.uint8)
-    lut[: len(OCC3D_COLORS)] = OCC3D_COLORS
+    lut[: len(palette)] = palette
     lut[SKY_LABEL] = (135, 206, 235)
     lut[IGNORE_LABEL] = (40, 40, 40)
     return lut[label]
@@ -171,11 +171,12 @@ def main() -> None:
     os.makedirs(args.out_dir, exist_ok=True)
     torch.manual_seed(args.seed)
 
+    free, palette = cfg.classes.free_label, cfg.classes.palette()
     overlaps, agree_num, agree_den = [], 0, 0
     for n, idx in enumerate(frames):
         s = ds[int(idx)]
-        ref = reference_grid(s, reference)
-        ov = lidar_overlap(ref, s, grid)
+        ref = reference_grid(s, reference, free)
+        ov = lidar_overlap(ref, s, grid, free)
         overlaps.append([ov[k] for k in SHIFTS])
         print(
             f"[{n + 1}/{len(frames)}] {s['token']}: LiDAR in occupied voxels "
@@ -185,9 +186,11 @@ def main() -> None:
             if not s["has_sup2d"][v]:
                 print(f"   {cam}: no pseudo-labels")
                 continue
-            rendered = render_reference(ref, s, v, grid, cfg.data.sup2d_downsample, args.device)
+            rendered = render_reference(
+                ref, s, v, grid, cfg.data.sup2d_downsample, args.device, free
+            )
             pseudo = s["sup2d_label"][v]
-            both = (pseudo < FREE_LABEL) & (rendered < FREE_LABEL)
+            both = (pseudo < free) & (rendered < free)
             agree = int((pseudo[both] == rendered[both]).sum())
             agree_num, agree_den = agree_num + agree, agree_den + int(both.sum())
             print(
@@ -196,7 +199,7 @@ def main() -> None:
             panels = [lidar_overlay(s, v)]
             hw = panels[0].shape[1::-1]
             panels += [
-                cv2.resize(colorize(x), hw, interpolation=cv2.INTER_NEAREST)
+                cv2.resize(colorize(x, palette), hw, interpolation=cv2.INTER_NEAREST)
                 for x in (pseudo, rendered)
             ]
             cv2.imwrite(

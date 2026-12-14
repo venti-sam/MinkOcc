@@ -63,10 +63,15 @@ and the original intrinsics scaled to the label resolution
 
 | Value | Meaning |
 |:--|:--|
-| 0-16 | Occ3D classes (`constants.OCC3D_CLASSES`) |
-| 17 | free |
+| 0 .. n-2 | the occupied classes of `classes.names` (Occ3D: 0-16) |
+| n-1 | free, always the last class (Occ3D: 17) |
 | 254 | sky (2D labels only) |
 | 255 | ignore / no label |
+
+The class list is the config's `classes:` section (`minkocc/taxonomy.py`),
+Occ3D-nuScenes by default. `cfg.classes.free_label` is the free id, and the
+model's output has `cfg.classes.num_classes` channels. Code that sees only
+the model's logits takes `logits.shape[1] - 1` as free.
 
 Occupancy state grids used by the BCE: 0 free, 1 occupied, 255 unknown.
 Occ3D voxels outside `mask_camera` are unknown, not free (gap #10).

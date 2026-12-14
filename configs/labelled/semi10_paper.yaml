@@ -9,10 +9,14 @@
 #
 # The paper's architecture: image features sampled at each LiDAR point
 # (fusion.type: point), no depth head, a purely sparse-convolutional decoder
-# and no confidence head.
+# and no confidence head. The paper's optimizer: Adam without weight decay,
+# one learning rate for everything, no mixed precision.
 _base_: ../base.yaml
 
 model:
+  image:
+    backbone: resnet                # ImageNet ResNet-50
+    drop_path: 0.0
   fusion:
     type: point
   depth:
@@ -34,6 +38,12 @@ loss:
 
 train:
   work_dir: work_dirs/minkocc_semi10_paper
+  optimizer: adam
+  weight_decay: 0.0
+  warmup_iters: 200
+  backbone_lr_mult: 1.0             # one learning rate for everything
+  layer_decay: 1.0
+  amp: false
   phases:
     - name: supervised
       until_epoch: 10

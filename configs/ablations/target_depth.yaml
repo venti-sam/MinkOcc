@@ -1,0 +1,11 @@
+# Ablation: the depth head also learns from the nearest occupied voxel of the
+# accumulated LiDAR target along each pixel, where the keyframe returns leave the
+# cell empty (they thin out beyond 20 m). Still no labels.
+_base_: ../minkocc_zero.yaml
+
+model:
+  depth:
+    from_targets: true
+
+train:
+  work_dir: work_dirs/ablations/target_depth

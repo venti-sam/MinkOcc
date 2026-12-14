@@ -1,0 +1,15 @@
+# Ablation: the paper's image backbone, an ImageNet-supervised ResNet-50, in
+# place of the self-supervised DINOv3 ViT-B/16. Its weights train at the full
+# learning rate, as in the paper; the rest of the optimizer is the main config's.
+_base_: ../minkocc_zero.yaml
+
+model:
+  image:
+    backbone: resnet
+    depth: 50
+    drop_path: 0.0                  # a ResNet has no ViT blocks
+
+train:
+  backbone_lr_mult: 1.0
+  layer_decay: 1.0                  # a ResNet trains at one rate
+  work_dir: work_dirs/ablations/resnet50

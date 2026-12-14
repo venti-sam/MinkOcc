@@ -28,8 +28,8 @@ from collections.abc import Sequence
 import numpy as np
 import torch
 
-from ..constants import FREE_LABEL, NUM_CLASSES, OCC3D_CLASSES
 from ..geometry import GridSpec, apply_transform, invert_pose
+from ..taxonomy import OCC3D, Taxonomy
 
 THRESHOLDS = (1.0, 2.0, 4.0)
 
@@ -104,7 +104,7 @@ def cast(
     origin: torch.Tensor,
     dirs: torch.Tensor,
     grid: GridSpec,
-    free_label: int = FREE_LABEL,
+    free_label: int,
 ):
     """Class and depth (metres) of each ray's first hit in a semantic grid."""
     lo = torch.tensor(grid.range_min, dtype=torch.float64, device=semantics.device)
@@ -152,13 +152,13 @@ class RayIoU:
     def __init__(
         self,
         grid: GridSpec,
-        num_classes: int = NUM_CLASSES,
-        free_label: int = FREE_LABEL,
+        classes: Taxonomy = OCC3D,
         thresholds=THRESHOLDS,
     ):
         self.grid = grid
-        self.num_classes = num_classes
-        self.free_label = free_label
+        self.classes = classes
+        num_classes = self.num_classes = classes.num_classes
+        self.free_label = classes.free_label
         self.thresholds = tuple(thresholds)
         self.dirs = lidar_ray_directions()
         self.counts = torch.zeros(
@@ -196,11 +196,7 @@ class RayIoU:
     def compute(self) -> dict:
         gt, pred = self.counts[0].numpy(), self.counts[1].numpy()
         classes = [c for c in range(self.num_classes) if c != self.free_label]
-        names = (
-            OCC3D_CLASSES
-            if self.num_classes == len(OCC3D_CLASSES)
-            else [str(i) for i in range(self.num_classes)]
-        )
+        names = self.classes.names
         per_t = []
         for j in range(len(self.thresholds)):
             tp = self.counts[2 + j].numpy()

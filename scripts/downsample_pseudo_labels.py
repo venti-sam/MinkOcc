@@ -53,7 +53,7 @@ def main() -> None:
             if os.path.exists(dst) and not args.overwrite:
                 continue
             src = args.src_template.format(root=cfg.data.root, cam=cam, stem=stem)
-            loaded = load_label_map(src, args.src_label_space, out_hw)
+            loaded = load_label_map(src, args.src_label_space, out_hw, cfg.classes)
             if loaded is None:
                 missing += 1
                 continue

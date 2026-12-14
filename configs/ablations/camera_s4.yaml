@@ -1,0 +1,10 @@
+# Ablation: deformable camera attention at the 1.6 m decoder level too (default:
+# the 3.2 m level only), before its keep-or-drop decision.
+_base_: ../minkocc_zero.yaml
+
+model:
+  fusion:
+    decoder_strides: [8, 4]
+
+train:
+  work_dir: work_dirs/ablations/camera_s4

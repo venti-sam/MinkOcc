@@ -123,7 +123,7 @@ def test_bottleneck_proposes_cells_no_voxel_reached(synthetic_root):
 
     model.train()
     phase = PhaseConfig(occ3d=True, lidar=False, render=False)
-    targets = build_targets(batch, phase)
+    targets = build_targets(batch, phase, free_label=cfg.classes.free_label)
     out = model(batch, occupied_target=targets.occupied)
     losses = Objective(cfg, GRID, None)(out, batch, targets, phase)
     sum(losses.values()).backward()
@@ -203,7 +203,7 @@ def test_confidence_head_learns_whether_the_class_is_right(synthetic_root):
     batch = collate([ds[0], ds[1]])
     model = MinkOcc(cfg).train()
     phase = PhaseConfig(occ3d=True, lidar=False, render=False)
-    targets = build_targets(batch, phase)
+    targets = build_targets(batch, phase, free_label=cfg.classes.free_label)
     out = model(batch, occupied_target=targets.occupied)
     assert out.conf_logits.shape == (len(out.coords),)
     losses = Objective(cfg, GRID, None)(out, batch, targets, phase)

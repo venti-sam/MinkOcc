@@ -1,7 +1,7 @@
 """2D pseudo-labels from open-vocabulary detection + segmentation (gaps #11, #12).
 
-Each Occ3D class (except "others" and "free") plus the sky gets a few text
-prompts. Grounding-DINO finds boxes for the prompts, SAM turns each box into a
+Each class that has prompts (``classes.prompts``; for Occ3D every class except
+"others" and "free") plus the sky gets a few text prompts. Grounding-DINO finds boxes for the prompts, SAM turns each box into a
 mask, and where masks overlap the detection with the highest Grounding-DINO
 score wins (as in the paper). The pixel confidence is that score; pixels no
 mask covers are left unlabelled (255).
@@ -15,50 +15,32 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from ..constants import IGNORE_LABEL, OCC3D_CLASSES, SKY_LABEL
-
-# Class name -> prompts. Keys are Occ3D class names, or "sky".
-PROMPTS: dict[str, tuple[str, ...]] = {
-    "barrier": ("barrier", "jersey barrier"),
-    "bicycle": ("bicycle",),
-    "bus": ("bus",),
-    "car": ("car", "van", "suv"),
-    "construction_vehicle": ("construction vehicle", "excavator", "crane"),
-    "motorcycle": ("motorcycle", "scooter"),
-    "pedestrian": ("pedestrian", "person"),
-    "traffic_cone": ("traffic cone",),
-    "trailer": ("trailer",),
-    "truck": ("truck",),
-    "driveable_surface": ("road",),
-    "other_flat": ("traffic island", "railway track"),
-    "sidewalk": ("sidewalk",),
-    "terrain": ("grass", "soil"),
-    "manmade": ("building", "wall", "fence", "pole", "traffic sign", "traffic light", "bridge"),
-    "vegetation": ("tree", "bush"),
-    "sky": ("sky",),
-}
+from ..constants import IGNORE_LABEL, SKY_LABEL
+from ..taxonomy import SKY, Taxonomy
 
 
-def class_id(name: str) -> int:
-    return SKY_LABEL if name == "sky" else OCC3D_CLASSES.index(name)
+def class_id(classes: Taxonomy, name: str) -> int:
+    return SKY_LABEL if name == SKY else classes.index(name)
 
 
-def prompt_table() -> list[tuple[str, int]]:
-    """All (prompt, label id) pairs."""
-    return [(p, class_id(name)) for name, prompts in PROMPTS.items() for p in prompts]
+def prompt_table(classes: Taxonomy) -> list[tuple[str, int]]:
+    """All (prompt, label id) pairs of the taxonomy's ``prompts``."""
+    return [
+        (p, class_id(classes, name)) for name, prompts in classes.prompts.items() for p in prompts
+    ]
 
 
-def prompt_groups(group_size: int) -> list[list[str]]:
+def prompt_groups(classes: Taxonomy, group_size: int) -> list[list[str]]:
     """Prompts split into groups; Grounding-DINO is run once per group.
 
     Fewer phrases per query keeps detection quality up (the text encoder sees
     all phrases at once and long queries dilute it).
     """
-    prompts = [p for p, _ in prompt_table()]
+    prompts = [p for p, _ in prompt_table(classes)]
     return [prompts[i : i + group_size] for i in range(0, len(prompts), group_size)]
 
 
-def phrase_to_label(phrase: str) -> int:
+def phrase_to_label(phrase: str, classes: Taxonomy) -> int:
     """Map a phrase returned by Grounding-DINO to a label id (IGNORE if unknown).
 
     The returned phrase is usually one of the prompts, but can be a fragment
@@ -66,7 +48,7 @@ def phrase_to_label(phrase: str) -> int:
     most words, preferring longer prompts on ties.
     """
     phrase = phrase.strip().lower().rstrip(".")
-    table = prompt_table()
+    table = prompt_table(classes)
     for prompt, label in table:
         if phrase == prompt:
             return label

@@ -1,0 +1,17 @@
+# Ablation: evidence for the fine keep-or-drop decisions, all together: camera
+# attention at 1.6 m, the depth cue at 1.6 / 0.8 / 0.4 m, recall-based keep thresholds
+# and depth supervision from the accumulated LiDAR target.
+_base_: ../minkocc_zero.yaml
+
+model:
+  fusion:
+    decoder_strides: [8, 4]
+  depth:
+    from_targets: true
+  depth_cue:
+    strides: [4, 2, 1]
+  decoder:
+    keep_recall: [0.995, 0.99, 0.98]
+
+train:
+  work_dir: work_dirs/ablations/fine_decisions

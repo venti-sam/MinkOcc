@@ -2,6 +2,7 @@
 
     python scripts/create_infos.py --root data/nuscenes --version v1.0-trainval
     python scripts/create_infos.py --root data/nuscenes --version v1.0-mini
+    python scripts/create_infos.py --root data/nuscenes --skip-missing   # partial download
 
 Writes ``minkocc_infos_{train,val}.pkl`` (``minkocc_infos_mini_{train,val}.pkl``
 for mini) next to the dataset. One record per keyframe, every pose a 4x4
@@ -104,6 +105,26 @@ def make_info(nusc, sample: dict, root: str, max_sweeps: int) -> dict:
     return info
 
 
+def keyframe_paths(info: dict) -> list[str]:
+    """Files every configuration reads for a frame: the LiDAR sweep and the six images."""
+    return [info["lidar_path"]] + [cam["path"] for cam in info["cams"].values()]
+
+
+def drop_incomplete_scenes(infos: list[dict], root: str) -> tuple[list[dict], dict[str, int]]:
+    """Keep the scenes whose keyframe files are all under ``root``.
+
+    Returns the kept infos and ``{scene_name: missing file count}`` for the
+    others. A scene goes as a whole: the LiDAR targets are accumulated over
+    all of its frames, and a scene with holes would give thinner targets.
+    """
+    missing: dict[str, int] = {}
+    for info in infos:
+        n = sum(not os.path.exists(os.path.join(root, p)) for p in keyframe_paths(info))
+        if n:
+            missing[info["scene_name"]] = missing.get(info["scene_name"], 0) + n
+    return [i for i in infos if i["scene_name"] not in missing], missing
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -114,6 +135,12 @@ def main() -> None:
     )
     parser.add_argument("--out-dir", default=None, help="default: --root")
     parser.add_argument("--max-sweeps", type=int, default=10)
+    parser.add_argument(
+        "--skip-missing",
+        action="store_true",
+        help="leave out the scenes whose keyframe files are not on disk (a partial "
+        "download); rerun once the rest has arrived",
+    )
     args = parser.parse_args()
 
     from nuscenes import NuScenes
@@ -135,6 +162,20 @@ def main() -> None:
             infos[split].append(make_info(nusc, sample, args.root, args.max_sweeps))
     for split, items in infos.items():
         items.sort(key=lambda i: (i["scene_name"], i["timestamp"]))
+        kept, missing = drop_incomplete_scenes(items, args.root)
+        if missing and not args.skip_missing:
+            raise SystemExit(
+                f"{split}: {sum(missing.values())} keyframe files of {len(missing)} scenes are "
+                f"not under {args.root} (first: {sorted(missing)[0]}). Finish the download, or "
+                "pass --skip-missing to leave those scenes out."
+            )
+        if missing:
+            scenes = len({i["scene_name"] for i in items})
+            print(
+                f"{split}: left out {len(missing)} of {scenes} scenes "
+                f"({len(items) - len(kept)} frames) with missing files"
+            )
+            items = kept
         path = os.path.join(out_dir, f"{prefix}_{split}.pkl")
         with open(path, "wb") as f:
             pickle.dump(

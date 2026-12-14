@@ -2,7 +2,7 @@
 
 On-disk format (one ``.npz`` per camera image)::
 
-    label       uint8 (H, W)  Occ3D class id (0-16), 254 = sky, 255 = no label
+    label       uint8 (H, W)  class id of ``classes`` (Occ3D: 0-16), 254 = sky, 255 = no label
     confidence  uint8 (H, W)  confidence * 255 (see scripts/generate_pseudo_labels.py)
 
 Legacy files from the original MinkOcc release (``label_map`` /
@@ -18,7 +18,8 @@ import os
 
 import numpy as np
 
-from ..constants import IGNORE_LABEL, OCC3D_CLASSES, SKY_LABEL
+from ..constants import IGNORE_LABEL, SKY_LABEL
+from ..taxonomy import OCC3D, Taxonomy
 
 LEGACY_GSAM18_CLASSES: tuple[str, ...] = (
     "background",
@@ -61,14 +62,17 @@ _LEGACY_TO_OCC3D = {
 }
 
 
-def legacy_lut() -> np.ndarray:
-    """Lookup table from legacy Grounded-SAM ids to Occ3D ids / SKY / IGNORE."""
+def legacy_lut(classes: Taxonomy = OCC3D) -> np.ndarray:
+    """Lookup table from legacy Grounded-SAM ids to class ids / SKY / IGNORE.
+
+    The legacy classes map to Occ3D names; a name ``classes`` does not have gives IGNORE.
+    """
     lut = np.full(256, IGNORE_LABEL, dtype=np.uint8)
     for i, name in enumerate(LEGACY_GSAM18_CLASSES):
         if name == "sky":
             lut[i] = SKY_LABEL
-        elif name in _LEGACY_TO_OCC3D:
-            lut[i] = OCC3D_CLASSES.index(_LEGACY_TO_OCC3D[name])
+        elif name in _LEGACY_TO_OCC3D and _LEGACY_TO_OCC3D[name] in classes.names:
+            lut[i] = classes.index(_LEGACY_TO_OCC3D[name])
     return lut
 
 
@@ -90,7 +94,9 @@ def _resample_nearest(array: np.ndarray, out_hw: tuple[int, int]) -> np.ndarray:
     return array[rows][:, cols]
 
 
-def load_label_map(path: str | None, label_space: str, out_hw: tuple[int, int]):
+def load_label_map(
+    path: str | None, label_space: str, out_hw: tuple[int, int], classes: Taxonomy = OCC3D
+):
     """Load one camera's pseudo-labels at ``out_hw``.
 
     Returns ``(label uint8, confidence float32)`` or ``None`` if the file is
@@ -103,7 +109,7 @@ def load_label_map(path: str | None, label_space: str, out_hw: tuple[int, int]):
         label = np.asarray(_first_key(data, "label", "label_map", "label_map.npy"))
         conf = np.asarray(_first_key(data, "confidence", "confidence_map", "confidence_map.npy"))
     if label_space == "legacy_gsam18":
-        label = legacy_lut()[label.astype(np.int64).clip(0, 255)]
+        label = legacy_lut(classes)[label.astype(np.int64).clip(0, 255)]
     elif label_space != "occ3d":
         raise ValueError(f"unknown label space {label_space!r}")
     label = _resample_nearest(label.astype(np.uint8), out_hw)

@@ -1,0 +1,18 @@
+# Ablation: targets voted with the point z-buffer alone, as before surfels. Rays
+# pass between sparse points (a car beside the ego vehicle that the scan barely
+# sampled), so what lies behind takes the label of what is in front: on 25
+# training scenes, 19% of the voxels these targets call car are car in Occ3D,
+# against 58% with surfels (docs/data.md, "Zero-label targets").
+#   python scripts/build_lidar_targets.py configs/ablations/point_visibility.yaml --dynamic semantic --semantics --visibility points --device cuda
+#   python scripts/compute_class_counts.py configs/ablations/point_visibility.yaml
+_base_: ../minkocc_zero.yaml
+
+data:
+  lidar_target_dir: data/nuscenes/minkocc/lidar_targets_zero
+
+loss:
+  class_weights:
+    counts_file: data/nuscenes/minkocc/class_counts_zero.json
+
+train:
+  work_dir: work_dirs/ablations/point_visibility

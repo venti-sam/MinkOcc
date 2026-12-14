@@ -1,0 +1,12 @@
+# Ablation: what the depth head says about each voxel (surface inside it, in front,
+# behind) is added to its features before the keep-or-drop decision of the 1.6, 0.8
+# and 0.4 m decoder levels. They have no image input otherwise. Two lookups per
+# voxel and camera, so cheap enough for the finest level.
+_base_: ../minkocc_zero.yaml
+
+model:
+  depth_cue:
+    strides: [4, 2, 1]
+
+train:
+  work_dir: work_dirs/ablations/depth_cue

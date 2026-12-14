@@ -29,7 +29,7 @@ and the final voxels (context for the semantic head). Pure PyTorch
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -50,6 +50,14 @@ class CameraContext:
     depth_prob: torch.Tensor | None = None  # (B * V, D, H_d, W_d), softmax over depth bins
     depth_centres: torch.Tensor | None = None  # (D,) metres
     depth_step: float = 0.0
+    cdf_cache: torch.Tensor | None = field(default=None, repr=False)
+
+    def depth_cdf(self) -> torch.Tensor:
+        """(B * V, D + 1, H_d, W_d): the probability of a surface nearer than each bin edge."""
+        if self.cdf_cache is None:
+            cdf = torch.cumsum(self.depth_prob.float(), dim=1)
+            self.cdf_cache = torch.cat([torch.zeros_like(cdf[:, :1]), cdf], dim=1).clamp(max=1.0)
+        return self.cdf_cache
 
 
 def depth_bin_centres(cfg: DepthConfig, device=None) -> torch.Tensor:
@@ -287,6 +295,100 @@ class DeformableCameraAttention(nn.Module):
             )  # (1, D, n, 1)
             out.append(s[0, :, :, 0].T)
         return torch.cat(out)
+
+
+class DepthCue(nn.Module):
+    """What the depth head says about each voxel, added to its features.
+
+    For every camera that sees the voxel, the depth distribution at its pixel
+    gives the probability that the surface lies inside the voxel (occupied),
+    in front of it (the voxel is hidden: no evidence) or behind it (the ray
+    passes through: free). Averaged and maximised over the cameras, with the
+    number of cameras, they go through a small MLP into the voxel's features.
+    Two lookups per (voxel, camera) in the cumulative depth map, so it is
+    cheap enough for the finest decoder levels, where attention is not.
+    The MLP's last layer starts at zero.
+    """
+
+    NUM_CUES = 6
+
+    def __init__(self, channels: int, grid: GridSpec, hidden: int):
+        super().__init__()
+        self.grid = grid
+        self.mlp = nn.Sequential(
+            nn.Linear(self.NUM_CUES, hidden), nn.ReLU(inplace=True), nn.Linear(hidden, channels)
+        )
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def cues(self, coords: torch.Tensor, stride: int, ctx: CameraContext) -> torch.Tensor:
+        """(N, 6): cameras / 2 (at most 1), mean and max p_surface, mean p_front,
+        mean and max p_behind."""
+        n = len(coords)
+        lo = torch.tensor(self.grid.range_min, dtype=torch.float32, device=coords.device)
+        xyz = (coords[:, 1:].float() + stride / 2.0) * self.grid.voxel_size + lo
+        pairs = camera_pairs(xyz, coords[:, 0], ctx)
+        out = xyz.new_zeros(n, self.NUM_CUES)
+        if pairs.row.numel() == 0:
+            return out
+        cdf = ctx.depth_cdf()
+        d_bins = cdf.shape[1] - 1
+        hd, wd = cdf.shape[-2:]
+        h_in, w_in = ctx.image_hw
+        edge0 = ctx.depth_centres[0] - 0.5 * ctx.depth_step  # metres at the first bin edge
+        half = 0.5 * stride * self.grid.voxel_size
+        lo_hi, start = [], 0
+        for img, count in enumerate(pairs.counts):
+            if count == 0:
+                continue
+            sl = slice(start, start + count)
+            start += count
+            # align_corners=True coordinates: -1 / +1 are the first / last cell centres.
+            x = ((pairs.uv[sl, 0] + 0.5) / w_in * wd - 0.5) / max(wd - 1, 1) * 2 - 1
+            y = ((pairs.uv[sl, 1] + 0.5) / h_in * hd - 0.5) / max(hd - 1, 1) * 2 - 1
+            d = pairs.depth[sl]
+            z = [((d + s * half - edge0) / ctx.depth_step) / d_bins * 2 - 1 for s in (-1.0, 1.0)]
+            grid = torch.stack([torch.cat([x, x]), torch.cat([y, y]), torch.cat(z)], dim=-1)
+            v = F.grid_sample(
+                cdf[img][None, None],
+                grid[None, None, None],
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            ).view(2, count)
+            lo_hi.append(v)
+        near, far = torch.cat(lo_hi, dim=1)  # cdf at the voxel's near and far faces
+        p_front = near
+        p_surface = (far - near).clamp(min=0.0)
+        p_behind = (1.0 - far).clamp(min=0.0)
+
+        row = pairs.row
+        cams = torch.bincount(row, minlength=n).to(out.dtype)
+        denom = cams.clamp(min=1.0)
+
+        def mean(v):
+            return out.new_zeros(n).index_add_(0, row, v) / denom
+
+        def peak(v):
+            return out.new_zeros(n).scatter_reduce(0, row, v, "amax", include_self=False)
+
+        return torch.stack(
+            [
+                (cams / 2).clamp(max=1.0),
+                mean(p_surface),
+                mean(p_front),
+                mean(p_behind),
+                peak(p_surface),
+                peak(p_behind),
+            ],
+            dim=1,
+        )
+
+    def forward(self, x: SparseTensor, ctx: CameraContext | None) -> SparseTensor:
+        if ctx is None or ctx.depth_prob is None:
+            return x
+        cue = self.mlp(self.cues(x.coords, x.stride, ctx))
+        return x.replace_feats(x.feats + cue.to(x.feats.dtype))
 
 
 class CameraFusionLayer(nn.Module):
