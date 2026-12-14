@@ -29,17 +29,9 @@ train:
   log_interval: 10
   phases:
     - name: pseudo3d
-      until_epoch: 2
-      sampler: all
-      occ3d: false
-      lidar: true
-      lidar_semantics: true
-      render: true
-    - name: self_training
       until_epoch: 4
       sampler: all
       occ3d: false
       lidar: true
       lidar_semantics: true
       render: true
-      teacher: true

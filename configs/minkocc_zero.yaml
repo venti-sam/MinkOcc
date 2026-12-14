@@ -14,17 +14,17 @@
 # a dense transformer bottleneck at stride 8, window attention at stride 4,
 # deformable camera attention and a confidence head.
 #
-# 1. pseudo3d (epochs 0-11): BCE on LiDAR targets, 3D CE on voted classes,
-#    2D rendering loss, depth.
-# 2. self_training (epochs 12-29): as above, plus an EMA teacher whose
-#    confident predictions label the voxels the votes leave open.
+# One phase, pseudo3d: BCE on LiDAR targets, 3D CE on voted classes, 2D
+# rendering loss, depth, confidence. The EMA-teacher phase that followed it
+# until Dec 2026 was dropped: it filled unseen space with motorcycles
+# (docs/runs/minkocc_zero_2026-12.md). The neural map stays off; it lowered
+# every score in that run.
 #
 # Needs (docs/data.md, "Zero-label targets"):
 #   python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --device cuda
 #   python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --dynamic semantic --semantics --device cuda
 #   python scripts/compute_class_counts.py configs/minkocc_zero.yaml
-# Occ3D labels are used only by evaluation, which also scores the predictions
-# fused over each scene by the neural map (eval.neural_map).
+# Occ3D labels are used only by evaluation.
 _base_: base.yaml
 
 data:
@@ -39,27 +39,11 @@ train:
   work_dir: work_dirs/minkocc_zero
   tracking:
     wandb_project: minkocc          # W&B, online once `wandb login` was run (docs/training.md, "Tracking")
-  teacher:
-    momentum: 0.999
-    threshold: 0.7
   phases:
     - name: pseudo3d
-      until_epoch: 12
-      sampler: all
-      occ3d: false
-      lidar: true
-      lidar_semantics: true
-      render: true
-    - name: self_training
       until_epoch: 30
       sampler: all
       occ3d: false
       lidar: true
       lidar_semantics: true
       render: true
-      teacher: true
-
-eval:
-  neural_map:
-    enabled: true
-    variance_from: [confidence, class_prob]  # is the confidence head a better variance than the class probability?

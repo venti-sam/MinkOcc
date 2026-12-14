@@ -301,6 +301,34 @@ because a parked car seen in a few laser rings also looks like lines).
 `--dynamic boxes --semantics` is also allowed: box-compensated geometry with
 voted classes.
 
+### Scoring the labels like a model
+
+`scripts/score_labels.py` scores label grids as if they were predictions, with
+the metrics of `minkocc-eval` (mIoU and geometry IoU in the camera mask,
+RayIoU). Occupied voxels keep their class, or count as `others` when the vote
+left them without one; free and unknown voxels count as free. This is how
+PseudoWorld (arXiv 2611.37459) reports its labels: 22.9 mIoU, 54.1 IoU and
+22.0 RayIoU on nuScenes val. The script also prints night and rain scenes on
+their own.
+
+To score labels on val, build them from val pseudo-labels in their own folder
+(`data/nuscenes/minkocc/val_only/`). Those labels are for measuring only and
+are never trained on:
+
+```bash
+TPL='data.sup2d_template="{root}/minkocc/val_only/pseudo2d_ds4/{cam}/{stem}.npz"'
+DIR=data.lidar_target_dir=data/nuscenes/minkocc/val_only/labels_v1
+python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --split val --device cuda "$TPL"
+python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --split val --dynamic semantic --semantics --device cuda "$TPL" $DIR
+python scripts/score_labels.py configs/minkocc_zero.yaml --split val $DIR --out labels_v1_val.json
+```
+
+RayIoU runs at about 1 s per frame on a GPU, and far slower on a CPU
+(`--no-rayiou` skips it). On every 14th training frame (2,010 frames, Occ3D as
+a development signal, no RayIoU), the surfel targets above score 15.24 mIoU
+and 55.81 IoU, and only 5.90 mIoU on night scenes. Of the scored voxels, 19.1%
+are unknown and 4.4% are occupied without a class.
+
 ## 4. 2D pseudo-labels
 
 ```bash

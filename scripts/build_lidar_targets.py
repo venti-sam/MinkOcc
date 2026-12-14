@@ -9,7 +9,14 @@
 
     # in parallel: --shard 0 --num-shards 8 (one process per GPU / core)
 
-For every training keyframe, writes ``{data.lidar_target_dir}/{scene}/{token}.npz``
+    # Val labels, only to score them (scripts/score_labels.py), never to train on:
+    # keep them and their 2D pseudo-labels in their own folders
+    python scripts/build_lidar_targets.py configs/minkocc_zero.yaml --split val \
+        --dynamic semantic --semantics --device cuda \
+        data.lidar_target_dir=data/nuscenes/minkocc/val_only/labels_v1 \
+        'data.sup2d_template="{root}/minkocc/val_only/pseudo2d_ds4/{cam}/{stem}.npz"'
+
+For every keyframe of ``--split`` (train by default), writes ``{data.lidar_target_dir}/{scene}/{token}.npz``
 with ``state`` (200, 200, 16) uint8: 0 free, 1 occupied, 255 unknown, in the
 unflipped ego frame (see minkocc/lidar_accumulation.py). With ``--semantics``
 also ``semantics`` (200, 200, 16) uint8: voted Occ3D class of each occupied
@@ -51,6 +58,7 @@ def main() -> None:
     parser.add_argument("config")
     parser.add_argument("overrides", nargs="*")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--split", default="train", choices=["train", "val"])
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument(
@@ -132,9 +140,9 @@ def main() -> None:
         parked_min_support=args.parked_min_support,
         visibility=args.visibility,
     )
-    infos = load_infos(cfg.data.train_info)
+    infos = load_infos(cfg.data.train_info if args.split == "train" else cfg.data.val_info)
     wanted = np.ones(len(infos), dtype=bool)
-    if args.only_unlabelled:
+    if args.only_unlabelled and args.split == "train":
         split = load_or_create_split(
             cfg.data.split_file, infos, cfg.data.labelled_ratio, cfg.data.split_seed
         )

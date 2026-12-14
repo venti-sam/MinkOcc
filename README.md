@@ -37,19 +37,19 @@ to complete it:
 fused over time in a world-aligned map by probabilistic winner-take-all,
 using the confidence as the variance. Movable classes and free space are
 forgotten with time, static structure is kept, and a voxel is occupied, free
-or unknown. Evaluation reports single-frame and fused scores side by side.
+or unknown. It is off by default: in the first full run it lowered every
+score (`eval.neural_map.enabled=true` turns it on).
 
 Every new part is a config switch, so the paper's model and the label-using
 protocols remain as ablations ([configs](#configs)). An untrained
 MinkOcc-Zero computes the same function as the sparse-convolutional network
 (the attention is zero-initialised), so that ablation is clean.
 
-**Status.** Everything is tested on synthetic data with known geometry
-(`pytest`, CPU), and the costs are measured on a GPU. Every stage has run on
-two real nuScenes scenes (pseudo-labels, targets, the alignment check and
-both training phases). **No model has been trained yet**: no accuracy number
-exists for this code, and the thresholds of the target builder and the
-neural map are untuned. See
+**Status.** The first full zero-label run (10–14 Dec 2026) reached 16.30
+mIoU and 20.24 RayIoU on 38 Occ3D val scenes; its report is
+[docs/runs/minkocc_zero_2026-12.md](docs/runs/minkocc_zero_2026-12.md).
+The pseudo-labels are the bottleneck: mostly right where they exist, but
+they cover too little of the scene. See also
 [docs/training.md](docs/training.md#what-has-not-been-verified).
 
 ```
@@ -153,7 +153,7 @@ TensorBoard logs and checkpoints (`best.pth` for the best val mIoU) to
 ([docs/training.md](docs/training.md#tracking), "Tracking"). Evaluation reports the standard Occ3D
 mIoU (camera-mask voxels, for prediction and ground truth alike), geometry
 IoU and RayIoU (SparseOcc protocol), frame by frame. With
-`eval.neural_map.enabled` (on in `minkocc_zero.yaml`) it then reports the
+`eval.neural_map.enabled=true` (off by default) it then reports the
 same metrics for each scene's predictions fused over time, and the share of
 scored voxels the fused map still calls unknown.
 
@@ -164,7 +164,7 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 
 | Config | Use |
 |:--|:--|
-| `minkocc_zero.yaml` | **The main line.** No human labels: LiDAR geometry, voted classes, rendering, depth, confidence, then an EMA teacher. Transformer bottleneck, deformable fusion, neural map at evaluation. |
+| `minkocc_zero.yaml` | **The main line.** No human labels: LiDAR geometry, voted classes, rendering, depth, confidence, in one phase. Transformer bottleneck, deformable fusion. |
 | `minkocc_zero_mini.yaml` | The same on nuScenes-mini, small and short, for debugging. |
 | `ablations/resnet50.yaml` | The paper's image backbone: an ImageNet ResNet-50 instead of the DINOv3 ViT-B/16. |
 | `ablations/paper_optimizer.yaml` | The paper's optimizer (Adam, no weight decay, one rate for the whole image backbone) instead of the usual ViT fine-tuning recipe. |
@@ -176,7 +176,6 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 | `ablations/fine_decisions.yaml` | All four of the above together. |
 | `ablations/point_fusion.yaml` | The paper's per-point camera fusion, no depth head. |
 | `ablations/sweeps5.yaml` | Five LiDAR sweeps as input instead of one keyframe. |
-| `ablations/no_self_training.yaml` | No EMA teacher. |
 | `ablations/point_visibility.yaml` | Targets voted with the point z-buffer alone, without surfels (the targets built before them). |
 | `labelled/semi10.yaml` | 10% of the scenes with Occ3D labels (the paper's setting, with the protocol fixes). |
 | `labelled/semi10_teacher.yaml` | The above plus mean-teacher 3D pseudo-labels. |
@@ -187,8 +186,8 @@ Start on nuScenes-mini to check the whole pipeline end to end:
 Ablations that are one switch need no file:
 
 ```bash
-minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.enabled=false   # single-frame only
-minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.stochastic=false
+minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.enabled=true    # also fused over time
+minkocc-eval configs/minkocc_zero.yaml CKPT eval.neural_map.enabled=true eval.neural_map.stochastic=false
 minkocc-train configs/minkocc_zero.yaml model.confidence=false train.work_dir=work_dirs/ablations/no_confidence
 minkocc-train configs/minkocc_zero.yaml model.image.frozen=true train.work_dir=work_dirs/ablations/frozen_backbone
 minkocc-train configs/minkocc_zero.yaml model.image.name=vit_small_patch16_dinov3.lvd1689m train.work_dir=work_dirs/ablations/vit_small

@@ -5,7 +5,7 @@
 
 Reports the standard Occ3D mIoU (camera-mask voxels only, for prediction and
 ground truth alike), geometry IoU and RayIoU, frame by frame. With
-``eval.neural_map.enabled=true`` (the default of minkocc_zero.yaml) it also
+``eval.neural_map.enabled=true`` (off by default) it also
 reports them for each scene's predictions fused over time by the neural map.
 """
 

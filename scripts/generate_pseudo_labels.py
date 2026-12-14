@@ -3,6 +3,9 @@
     pip install -e .[pseudo]
     python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --device cuda
     # in parallel: --shard 0 --num-shards 8
+    # val, only to score the labels built from them (scripts/score_labels.py), in their own folder:
+    python scripts/generate_pseudo_labels.py configs/minkocc_zero.yaml --split val --device cuda \
+        'data.sup2d_template="{root}/minkocc/val_only/pseudo2d_ds4/{cam}/{stem}.npz"'
 
 About 0.6 s per image on an RTX 5080 (nuScenes train: 168,780 images, about
 28 hours). Both models run in half precision and the image features of

@@ -390,7 +390,6 @@ open-vocabulary detectors, and the geometry from the sensors.
 | voxel classes | 2D pseudo-labels voted over all views of the scene | voted 3D CE |
 | image classes | 2D pseudo-labels | rendering |
 | depth | projected LiDAR | depth CE |
-| occupied voxels without a vote (phase 2) | EMA teacher | teacher 3D CE, unweighted |
 | class confidence | whether the predicted class matched the target | confidence BCE |
 
 Class weights come from the voted targets. Occ3D is read only by evaluation.
@@ -424,8 +423,7 @@ Each row changes one thing from `minkocc_zero.yaml`:
 | Does depth supervision from the accumulated target help? | `configs/ablations/target_depth.yaml` |
 | Does the deformable fusion and depth head beat per-point fusion? | `configs/ablations/point_fusion.yaml` |
 | Do more input sweeps help, or smear movers? | `configs/ablations/sweeps5.yaml` |
-| Does self-training help? | `configs/ablations/no_self_training.yaml` |
-| Does fusing over time help? | no training: `minkocc-eval` prints single-frame and fused scores |
+| Does fusing over time help? | no training: `minkocc-eval ... eval.neural_map.enabled=true` prints single-frame and fused scores |
 | Stochastic or deterministic fusion? | `minkocc-eval ... eval.neural_map.stochastic=false` |
 | Do mover shadows and parked objects help? | rebuild the targets with `--mover-shadow 0 --parked-min-support 0` into another `data.lidar_target_dir` |
 | How far is zero-label from labels? | `configs/labelled/semi10.yaml`, `configs/labelled/full.yaml` |
@@ -581,9 +579,9 @@ a choice are optimistic.
   identity, that attention reaches where it should and that gradients flow;
   the benchmark shows the cost and that the decoder can now reach every
   voxel. Neither shows accuracy.
-* Whether the neural map improves the scores on real scenes, and whether the
-  confidence head is calibrated enough to serve as a variance (evaluation
-  of `minkocc_zero` compares it with the class probability). Its constants
+* Why the neural map lowered every score in the first full run (mIoU by
+  0.1 to 0.8, RayIoU by 3.3 to 4.2, with either variance), and whether the
+  confidence head is calibrated enough to serve as a variance. Its constants
   are AME-2's or guesses (`free_var`, the growth rates), all untuned. The
   tests cover the fusion rule, world alignment under rotation, scrolling,
   forgetting and the scene-ordered evaluation on synthetic frames.
