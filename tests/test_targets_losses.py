@@ -1,12 +1,18 @@
 import numpy as np
 import torch
 
-from minkocc.config import PhaseConfig
+from minkocc.config import PhaseConfig, load_config
 from minkocc.constants import FREE_LABEL, IGNORE_LABEL, STATE_FREE, STATE_OCCUPIED, STATE_UNKNOWN
-from minkocc.losses import effective_number_weights, occupancy_bce, semantic_ce
+from minkocc.losses import (
+    Objective,
+    effective_number_weights,
+    occupancy_bce,
+    semantic_ce,
+    teacher_targets,
+)
 from minkocc.models.minkocc import OccOutput
 from minkocc.models.sparse_unet import DecoderLevel
-from minkocc.targets import build_targets, lookup_grid, occ3d_state, pool_grid
+from minkocc.targets import Targets, build_targets, lookup_grid, occ3d_state, pool_grid
 
 SHAPE = (8, 8, 4)
 
@@ -128,6 +134,46 @@ def test_effective_number_weights_ignore_classes_the_labels_almost_never_contain
     np.testing.assert_allclose(w[:3].mean(), 1.0)
     # A class exactly at the floor stays.
     assert effective_number_weights([5.0, 1.0], 0.999, min_count=1.0)[1] > 0
+
+
+def test_teacher_only_labels_occupied_voxels_without_a_class_and_is_not_class_weighted():
+    # Frame 0 has a LiDAR target with votes; frame 1 has no geometry target at all.
+    state = torch.full((2, *SHAPE), STATE_UNKNOWN, dtype=torch.uint8)
+    sem = torch.full((2, *SHAPE), IGNORE_LABEL, dtype=torch.long)
+    state[0, 0, 0, 0] = STATE_OCCUPIED  # occupied, the votes left it open
+    state[0, 1, 0, 0] = STATE_OCCUPIED
+    sem[0, 1, 0, 0] = 11  # occupied, voted road
+    state[0, 3, 0, 0] = STATE_FREE
+    sem[0, 3, 0, 0] = FREE_LABEL  # (frame 0, 2, 0, 0) stays unknown: no sensor saw it
+    targets = Targets(
+        state,
+        sem,
+        has_state=torch.tensor([True, False]),
+        has_semantics=torch.tensor([True, False]),
+        voted=torch.tensor([True, False]),
+    )
+    moto = 6
+    pseudo = torch.full((2, *SHAPE), moto, dtype=torch.long)
+    kept = teacher_targets(pseudo, targets)
+    assert kept[0, 0, 0, 0] == moto
+    assert kept[0, 1, 0, 0] == IGNORE_LABEL  # the vote wins
+    assert kept[0, 2, 0, 0] == IGNORE_LABEL  # unseen space gets no teacher label
+    assert kept[0, 3, 0, 0] == IGNORE_LABEL  # LiDAR free
+    assert (kept[1] == moto).all()  # no geometry target: the teacher's own voxels
+
+    coords = torch.tensor([[0, 0, 0, 0], [0, 1, 0, 0], [0, 2, 0, 0], [0, 3, 0, 0], [1, 5, 5, 1]])
+    logits = torch.randn(5, 18)
+    out = _output(coords, logits, torch.zeros(5))
+    w = torch.ones(18)
+    w[moto] = 7.7
+    cfg = load_config(None, [])
+    losses = Objective(cfg, None, w)(
+        out, {}, targets, PhaseConfig(lidar=True, lidar_semantics=True), pseudo
+    )
+    ce = torch.nn.functional.cross_entropy(
+        logits[[0, 4]], torch.tensor([moto, moto]), reduction="none"
+    )
+    torch.testing.assert_close(losses["ce3d_teacher"], cfg.loss.teacher_weight * ce.mean())
 
 
 def test_weighted_ce_matches_torch_and_skips_zero_weight_samples():

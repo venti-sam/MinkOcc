@@ -339,6 +339,25 @@ def depth_loss(
     return F.cross_entropy(logits, idx[valid])
 
 
+def teacher_targets(pseudo_semantics: torch.Tensor, targets: Targets) -> torch.Tensor:
+    """The teacher's labels that reach the loss: it only adds classes.
+
+    Where a frame has a geometry target, only voxels that target calls occupied
+    and that have no class yet (no confident vote) get the teacher's label.
+    Space no sensor saw gets none: the teacher's guesses there are not checked
+    by anything, and once they filled it with motorcycles. A frame without any
+    geometry target keeps all of the teacher's confident occupied voxels.
+
+    The loss on these labels is not class-weighted: a class weight multiplies
+    the teacher's own mistakes on a rare class, which the student learns and
+    the teacher then copies.
+    """
+    has_state = targets.has_state[:, None, None, None]
+    voted_known = targets.voted[:, None, None, None] & (targets.semantics != IGNORE_LABEL)
+    open_ = ~voted_known & (targets.occupied | ~has_state)
+    return torch.where(open_, pseudo_semantics, torch.full_like(pseudo_semantics, IGNORE_LABEL))
+
+
 class Objective:
     """Weighted sum of the losses that are active in a phase."""
 
@@ -367,14 +386,8 @@ class Objective:
                 out, targets.semantics, targets.voted, cw
             )
         if pseudo_semantics is not None:
-            # The teacher labels frames without Occ3D labels; where a frame has
-            # voted classes it only fills the voxels the votes leave open.
-            voted_known = targets.voted[:, None, None, None] & (targets.semantics != IGNORE_LABEL)
-            teacher = torch.where(
-                voted_known, torch.full_like(pseudo_semantics, IGNORE_LABEL), pseudo_semantics
-            )
             losses["ce3d_teacher"] = lc.teacher_weight * semantic_ce(
-                out, teacher, ~targets.has_occ3d_semantics, cw
+                out, teacher_targets(pseudo_semantics, targets), ~targets.has_occ3d_semantics
             )
         if out.conf_logits is not None and lc.confidence_weight > 0:
             losses["confidence"] = lc.confidence_weight * confidence_loss(

@@ -21,7 +21,7 @@ fi
 
 config=$1
 shift
-session=train-$(basename "${config%.yaml}")
+session=${MINKOCC_SESSION:-train-$(basename "${config%.yaml}")}   # set it for a second run of one config
 if docker exec "$NAME" tmux has-session -t "$session" 2> /dev/null; then
     echo "A session '$session' is already running. Attach: docker exec -it $NAME tmux attach -t $session" >&2
     exit 1

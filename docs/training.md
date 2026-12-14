@@ -35,7 +35,12 @@ schedule (linear warm-up, then cosine) runs over all phases.
   same CE on the classes voted from 2D pseudo-labels into the LiDAR targets.
   It is logged apart (`ce3d_voted`) and weighted lower than Occ3D CE, since
   the votes are noisier. With a teacher, the teacher only labels the voxels
-  the votes leave open.
+  the votes leave open: occupied in the LiDAR target but without a confident
+  vote. Space no sensor saw gets no teacher label, and the teacher CE is not
+  class-weighted. Both once went wrong together: the teacher's guesses in
+  unseen space, weighted 7.7 for motorcycle against 0.014 for road, taught
+  the student to fill unseen space with motorcycles, and the teacher copied
+  the student (motorcycle IoU 13.6 at epoch 10, 0.2 from epoch 15).
 * **Confidence** (`loss.confidence_weight`, when `model.confidence`): BCE
   between the confidence head and "the predicted class equals the target",
   on voxels that have a class target. The class logits are detached, so it
@@ -385,7 +390,7 @@ open-vocabulary detectors, and the geometry from the sensors.
 | voxel classes | 2D pseudo-labels voted over all views of the scene | voted 3D CE |
 | image classes | 2D pseudo-labels | rendering |
 | depth | projected LiDAR | depth CE |
-| remaining voxels (phase 2) | EMA teacher | teacher 3D CE |
+| occupied voxels without a vote (phase 2) | EMA teacher | teacher 3D CE, unweighted |
 | class confidence | whether the predicted class matched the target | confidence BCE |
 
 Class weights come from the voted targets. Occ3D is read only by evaluation.
